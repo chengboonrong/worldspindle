@@ -1,0 +1,181 @@
+//! Run explicitly on a disposable, unlocked AVD. See docs/ANDROID.md.
+//! Never print UI contents, screenshots, or raw logcat output in CI.
+use serde_json::Value;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+fn cli(args: &[&str], out: &Path) -> Output {
+    // Keep scrcpy off PATH to test the static fallback even on developer machines.
+    Command::new(env!("CARGO_BIN_EXE_sim-cli"))
+        .arg("android")
+        .args(args)
+        .current_dir(out)
+        .env("PATH", out)
+        .output()
+        .expect("launch sim-cli")
+}
+
+fn report(output: Output, code: i32) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "CLI error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("CLI returned invalid JSON")
+}
+
+fn adb(serial: &str, args: &[&str]) -> String {
+    let sdk = PathBuf::from(
+        env::var_os("ANDROID_HOME").expect("set ANDROID_HOME to an absolute SDK path"),
+    );
+    assert!(sdk.is_absolute());
+    let binary = sdk
+        .join("platform-tools")
+        .join(format!("adb{}", env::consts::EXE_SUFFIX));
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .kill_on_drop(true)
+        .args(["-s", serial])
+        .args(args)
+        .env_remove("ADB_SERVER_SOCKET")
+        .env_remove("ANDROID_ADB_SERVER_ADDRESS")
+        .env_remove("ANDROID_ADB_SERVER_PORT");
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), command.output()).await
+        })
+        .expect("ADB helper timed out")
+        .expect("start SDK adb");
+    assert!(result.status.success(), "ADB command failed: {args:?}");
+    String::from_utf8(result.stdout).expect("ADB text")
+}
+
+fn scratch(serial: &str) -> Vec<String> {
+    let mut paths: Vec<String> = adb(serial, &["shell", "ls", "-1", "/data/local/tmp"])
+        .lines()
+        .filter(|name| name.starts_with("worldspindle-"))
+        .map(str::to_owned)
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn check_files(out: &Path, record: &Value, names: &[&str]) -> PathBuf {
+    let dir = out.join(record["directory"].as_str().expect("missing directory"));
+    assert_eq!(dir.parent().unwrap(), out.join("runs"));
+    let bytes = fs::read(dir.join("manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut expected = record.clone();
+    expected.as_object_mut().unwrap().remove("directory");
+    assert_eq!(manifest, expected);
+    assert_eq!(manifest["source"], "adb");
+    let hashes = manifest["artifacts_sha256"].as_object().unwrap();
+    assert_eq!(hashes.len(), names.len());
+    for name in names {
+        let raw = fs::read(dir.join(name)).unwrap();
+        assert_eq!(hashes[*name], sim_spec::sha256(&raw));
+    }
+    let png = fs::read(dir.join("screen.png")).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    assert!(width > 0 && height > 0);
+    println!(
+        "Verified {width}x{height} screenshot and {} artifact hashes",
+        names.len()
+    );
+    dir
+}
+
+#[test]
+#[ignore = "requires ANDROID_HOME and ANDROID_SERIAL for a disposable running AVD"]
+fn live_emulator() {
+    let target = env::var("ANDROID_SERIAL").expect("set ANDROID_SERIAL to an emulator serial");
+    assert!(target.strip_prefix("emulator-").is_some_and(|port| {
+        port.parse::<u16>()
+            .is_ok_and(|n| n > 0 && n.to_string() == port)
+    }));
+    let temp = tempfile::tempdir().unwrap();
+    let out = temp.path();
+    let inventory = report(cli(&["devices"], out), 0);
+    assert_eq!(
+        inventory["emulators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["serial"] == target && row["state"] == "device")
+            .count(),
+        1,
+        "expected exactly one matching online AVD"
+    );
+    assert!(
+        ["ro.boot.qemu", "ro.kernel.qemu"].iter().any(|key| adb(
+            &target,
+            &["shell", "getprop", key]
+        )
+        .trim()
+            == "1"),
+        "expected an emulator"
+    );
+    let api = adb(&target, &["shell", "getprop", "ro.build.version.sdk"]);
+    if let Ok(expected) = env::var("WORLDSPINDLE_TEST_API") {
+        assert_eq!(api.trim(), expected);
+    }
+    println!("Testing {target} on Android API {}", api.trim());
+    let before = scratch(&target);
+
+    // Settings gives the UI test a stable target independent of launcher setup.
+    let launch = adb(
+        &target,
+        &[
+            "shell",
+            "am",
+            "start",
+            "-W",
+            "-a",
+            "android.settings.SETTINGS",
+        ],
+    );
+    assert!(launch.contains("Status: ok"), "Settings did not open");
+    let pid = adb(&target, &["shell", "pidof", "com.android.settings"]);
+    let pid = pid
+        .trim()
+        .parse::<std::num::NonZeroU32>()
+        .expect("one Settings process");
+    let capture = report(
+        cli(
+            &["capture", "--serial", &target, "--pid", &pid.to_string()],
+            out,
+        ),
+        0,
+    );
+    assert_eq!(capture["mode"], "capture");
+    assert_eq!(capture["serial"], target);
+    assert_eq!(capture["logcat_pid"], pid.get());
+    let dir = check_files(out, &capture, &["screen.png", "ui.xml", "logcat.txt"]);
+    let xml = fs::read_to_string(dir.join("ui.xml")).unwrap();
+    assert!(
+        xml.contains("package=\"com.android.settings\""),
+        "Settings missing from UI hierarchy"
+    );
+    assert_eq!(scratch(&target), before, "UI dump left a scratch directory");
+
+    let fallback = report(
+        cli(&["mirror", "--serial", &target, "--seconds", "1"], out),
+        2,
+    );
+    assert_eq!(fallback["mode"], "screenshot_only");
+    assert_eq!(fallback["interactive"], false);
+    assert_eq!(fallback["serial"], target);
+    assert_ne!(dir, check_files(out, &fallback, &["screen.png"]));
+    println!(
+        "Verified Settings hierarchy, PID-scoped log capture, cleanup and screenshot fallback"
+    );
+}
