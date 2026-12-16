@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "sim-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "sim-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "png",
  "roxmltree",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "sim-spec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jsonschema",
  "serde",

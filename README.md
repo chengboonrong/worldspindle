@@ -1,4 +1,4 @@
-# Worldspindle · Android preview
+# Worldspindle v0.2 · Android diagnostics
 
 The [Android diagnostics guide](docs/ANDROID.md) covers emulator discovery, screen and UI capture, PID-specific logcat and interactive scrcpy mirroring. Run `cargo run --locked -p sim-cli -- android devices` to check your local tools.
 
@@ -65,4 +65,4 @@ cargo test --workspace
 cargo deny --locked check
 ```
 
-The last command requires cargo-deny. The [GitHub Actions template](docs/ci/ci.yml) is inactive. To enable it, a maintainer with workflow access can move it to `.github/workflows/ci.yml`. See [security boundaries](SECURITY.md) and [contribution notes](CONTRIBUTING.md). The original design documents describe future versions as well. The Android preview uses an existing emulator. App provisioning, mobile SWS actors, an embedded desktop UI and multi-actor scheduling are still pending.
+The last command requires cargo-deny. The [Android workflow](.github/workflows/android.yml) runs the Rust suite and live Pixel 5 and Pixel Tablet tests on Android 15. It verifies both the screenshot fallback and interactive scrcpy display and input. The separate [CI template](docs/ci/ci.yml) remains inactive. See [security boundaries](SECURITY.md) and [contribution notes](CONTRIBUTING.md). The original design documents describe future versions as well. Android diagnostics use an existing emulator. App provisioning, mobile SWS actors, an embedded desktop UI and multi-actor scheduling are still pending.
