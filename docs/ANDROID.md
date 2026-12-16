@@ -35,8 +35,17 @@ Logs are opt-in. Add `--pid 123` to capture the last 200 [logcat](https://develo
 
 The runner never stops the AVD or the shared ADB server. Commands have a 15-second deadline, with separate five-second limits for scratch directory operations and tool detection, and a 15-second startup allowance for mirroring. UIAutomator writes inside a newly created directory under `/data/local/tmp`. After successful creation the runner attempts to delete only its XML file and that directory on every result, including cancellation. A device disconnect or abrupt termination may leave files behind. Check the reported cleanup error before rerunning.
 
-## Verification on 16 December 2026
+## Live emulator test
 
-Linux x86-64 discovery was exercised with ADB 37.0.4 and scrcpy 5.1. It returned an empty emulator list. Capture against an absent emulator returned UNSUPPORTED with exit 2. This host had neither a running AVD nor KVM. Device-side behavior remains unverified on a live Android runtime.
+The [Android workflow](../.github/workflows/android.yml) runs a Rust workspace check and two independent Android API 35 jobs on GitHub-hosted Ubuntu runners. The phone uses the Pixel 5 profile and the tablet uses the Pixel Tablet profile. Each job creates a fresh x86_64 AVD with [Android Emulator Runner](https://github.com/ReactiveCircus/android-emulator-runner), runs the test and tears down the AVD. A failure on one profile leaves the other job running. Pushes to this branch or main and pull requests trigger the workflow where it is present.
 
-The Unix CLI tests supply controlled executables to verify target selection, PID filtering, screenshot fallback, hash consistency and cleanup under failures. Core tests cover malformed output, limits, timeout and cancellation. Execute `cargo test --locked --workspace` for all tests. For a live check, use the commands above on a phone and tablet AVD in turn, compare the captured PNG and XML to the visible test screen, verify the manifest hashes, and confirm input in the mirror by navigating a disposable app. Verify the temporary UI directory is gone after capture and cancellation.
+For a local run, set `ANDROID_HOME` to the absolute SDK path, boot a disposable AVD, and use its actual serial. This test wakes the emulator, requests dismissal of the keyguard and opens Settings. It changes the foreground app and captures the display, UI tree, and Settings logs. Never use it with sensitive data.
+
+```sh
+export ANDROID_SERIAL=emulator-5554
+cargo test --locked -p sim-cli --test android_live -- --include-ignored --nocapture
+```
+
+[The live test](../apps/cli/tests/android_live.rs) requires one matching online emulator. It checks the emulator property and, in CI, API 35. It opens Android Settings, selects its process ID and runs the same CLI used by developers. If the UI tree lacks Settings during startup, it retries the launch up to twice. CLI errors, invalid evidence and cleanup failures fail immediately. The assertions cover the Settings package in the XML, a valid screenshot, a PID-scoped log file, manifest consistency, SHA-256 hashes, and removal of the temporary UI directory. An empty PID-filtered log is allowed. The test also hides scrcpy to verify that mirroring falls back to a screenshot with exit 2. It does not exercise the interactive scrcpy window.
+
+Evidence stays in a temporary directory. The workflow uploads no screenshots, UI XML or logcat data. The test fails if the selected emulator is missing. The ordinary `cargo test --workspace --locked` command skips the live test and runs the offline suite, including the simulated-tool tests for timeouts, cancellation, quota limits, ambiguous targets and cleanup failures.
