@@ -94,9 +94,48 @@ fn check_files(out: &Path, record: &Value, names: &[&str]) -> PathBuf {
     dir
 }
 
-// On cold boot Android can bring the launcher or system UI to the front even
-// after am start -W returns success. Retry only that readiness check. Every
-// capture must still pass the CLI, evidence and cleanup checks.
+fn settings_focused(windows: &str) -> bool {
+    windows.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("mCurrentFocus=Window{") && line.contains(" com.android.settings/")
+    })
+}
+
+#[test]
+fn focus_requires_the_current_settings_window() {
+    assert!(settings_focused(
+        "  mCurrentFocus=Window{abc u0 com.android.settings/.Settings}"
+    ));
+    for other in [
+        "",
+        "mCurrentFocus=null",
+        "mFocusedApp=ActivityRecord{abc u0 com.android.settings/.Settings}",
+        "mCurrentFocus=Window{abc u0 com.android.settings.other/.Settings}",
+        "mCurrentFocus=Window{abc u0 com.android.systemui/.Dialog}\nmLastFocus=Window{abc u0 com.android.settings/.Settings}",
+    ] {
+        assert!(!settings_focused(other));
+    }
+}
+
+// A cold AVD may replace the foreground window while accessibility starts.
+// Require four consecutive focus samples before the first UIAutomator dump.
+// Avoid logging window contents. A capture error still fails immediately.
+fn wait_for_settings(target: &str) -> bool {
+    let mut consecutive = 0;
+    for _ in 0..10 {
+        if settings_focused(&adb(target, &["shell", "dumpsys", "window"])) {
+            consecutive += 1;
+            if consecutive == 4 {
+                return true;
+            }
+        } else {
+            consecutive = 0;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    false
+}
+
 fn capture_settings(target: &str, out: &Path, before: &[String]) -> PathBuf {
     for attempt in 1..=3 {
         adb(target, &["shell", "input", "keyevent", "KEYCODE_WAKEUP"]);
@@ -113,6 +152,10 @@ fn capture_settings(target: &str, out: &Path, before: &[String]) -> PathBuf {
             ],
         );
         assert!(launch.contains("Status: ok"), "Settings did not open");
+        if !wait_for_settings(target) {
+            eprintln!("Settings focus not stable on attempt {attempt}");
+            continue;
+        }
         let pid = adb(target, &["shell", "pidof", "com.android.settings"]);
         let pid = pid
             .trim()
@@ -148,7 +191,7 @@ fn capture_settings(target: &str, out: &Path, before: &[String]) -> PathBuf {
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
     }
-    panic!("Settings missing from UI hierarchy after three launches");
+    panic!("Settings did not stabilize in the foreground and hierarchy after three launches");
 }
 
 #[test]
