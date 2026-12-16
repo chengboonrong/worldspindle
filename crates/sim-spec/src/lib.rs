@@ -1,0 +1,213 @@
+//! A world and every listed scenario must validate before any provisioning.
+mod load;
+pub use load::{SpecError, load};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+macro_rules! id {
+    ($($name:ident),*) => {$(
+        #[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord,Deserialize,Serialize,Hash)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+        impl std::fmt::Display for $name {
+            fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { self.0.fmt(f) }
+        }
+    )*}
+}
+id!(WorldId, RunId, ActorId, ResourceId, CommandId, EventId);
+
+pub const CAPABILITIES: &[&str] = &[
+    "submit_payment",
+    "print_receipt",
+    "capture_then_drop_response",
+    "captures",
+    "receipts",
+];
+
+#[derive(Debug)]
+pub struct Package {
+    pub world: World,
+    pub scenarios: BTreeMap<String, Scenario>,
+    pub hashes: BTreeMap<String, String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct World {
+    pub metadata: Metadata,
+    pub world: Settings,
+    pub actors: BTreeMap<ActorId, Cashier>,
+    pub resources: BTreeMap<ResourceId, Resource>,
+    pub scenarios: Vec<String>,
+    #[serde(default)]
+    pub requirements: Vec<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Metadata {
+    pub id: WorldId,
+    pub name: String,
+    pub version: String,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Settings {
+    pub seed: u64,
+    pub clock: String,
+    pub isolation: String,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Cashier {
+    pub adapter: String,
+    pub config: Links,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Links {
+    pub payment_resource: ResourceId,
+    pub printer_resource: ResourceId,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "adapter", content = "config", rename_all = "kebab-case")]
+pub enum Resource {
+    PaymentSandbox { currency: String },
+    SyntheticPrinter { encoding: String },
+}
+
+#[derive(Debug)]
+pub struct Scenario {
+    pub id: String,
+    pub steps: Vec<Step>,
+}
+#[derive(Debug)]
+pub struct Step {
+    pub id: CommandId,
+    pub primitive: Primitive,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Primitive {
+    Action(Action),
+    WaitFor(Wait),
+    Assert(Assertion),
+    InjectFault(Fault),
+    Restore(Restore),
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    pub actor: ActorId,
+    pub operation: Operation,
+    #[serde(default = "default_timeout")]
+    pub timeout_ms: u64,
+    pub args: Args,
+    #[serde(default)]
+    pub expect_outcome: Expected,
+}
+fn default_timeout() -> u64 {
+    2000
+}
+#[derive(Debug, Deserialize, Serialize, Copy, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    SubmitPayment,
+    PrintReceipt,
+}
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Args {
+    pub order_id: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Ok,
+    OutcomeUnknown,
+    Timeout,
+    Cancelled,
+    Unsupported,
+    PermissionDenied,
+    RuntimeUnavailable,
+    Error,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Expected {
+    One(Outcome),
+    Many(Vec<Outcome>),
+}
+impl Default for Expected {
+    fn default() -> Self {
+        Self::One(Outcome::Ok)
+    }
+}
+impl Expected {
+    pub fn allows(&self, out: Outcome) -> bool {
+        match self {
+            Self::One(o) => *o == out,
+            Self::Many(v) => v.contains(&out),
+        }
+    }
+}
+pub type Filter = BTreeMap<String, Value>;
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wait {
+    pub event: String,
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub filter: Filter,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assertion {
+    pub source: String,
+    pub query: Option<String>,
+    #[serde(default)]
+    pub filter: Filter,
+    pub field: Option<String>,
+    pub operator: Operator,
+    pub expected: Value,
+}
+#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum Operator {
+    Equals,
+    CountEquals,
+    SumEquals,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fault {
+    pub id: String,
+    pub resource: ResourceId,
+    pub effect: String,
+    #[serde(default)]
+    pub params: Params,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Params {
+    pub count: u32,
+}
+impl Default for Params {
+    fn default() -> Self {
+        Self { count: 1 }
+    }
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restore {
+    pub fault: String,
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            write!(s, "{b:02x}").expect("writing to string");
+            s
+        })
+}

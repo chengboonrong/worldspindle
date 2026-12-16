@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SWS 0.1 world",
+  "type": "object",
+  "properties": {
+    "sws_version": {
+      "const": "0.1.0"
+    },
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "version"
+      ]
+    },
+    "world": {
+      "type": "object",
+      "properties": {
+        "seed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "clock": {
+          "const": "monotonic"
+        },
+        "isolation": {
+          "const": "local"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "seed",
+        "clock",
+        "isolation"
+      ]
+    },
+    "actors": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+      },
+      "minProperties": 1,
+      "maxProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "adapter": {
+            "const": "synthetic-cashier"
+          },
+          "config": {
+            "type": "object",
+            "properties": {
+              "payment_resource": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+              },
+              "printer_resource": {
+                "type": "string",
+                "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "payment_resource",
+              "printer_resource"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "adapter",
+          "config"
+        ]
+      }
+    },
+    "resources": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+      },
+      "minProperties": 2,
+      "maxProperties": 2,
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "adapter": {
+                "const": "payment-sandbox"
+              },
+              "config": {
+                "type": "object",
+                "properties": {
+                  "currency": {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "currency"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "adapter",
+              "config"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "adapter": {
+                "const": "synthetic-printer"
+              },
+              "config": {
+                "type": "object",
+                "properties": {
+                  "encoding": {
+                    "const": "escpos"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "encoding"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "adapter",
+              "config"
+            ]
+          }
+        ]
+      }
+    },
+    "scenarios": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 160
+      },
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 160
+      },
+      "minItems": 0,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "applications": {
+      "const": {}
+    },
+    "environment": {
+      "const": {}
+    },
+    "evidence": {
+      "const": {}
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "sws_version",
+    "metadata",
+    "world",
+    "actors",
+    "resources",
+    "scenarios"
+  ]
+}

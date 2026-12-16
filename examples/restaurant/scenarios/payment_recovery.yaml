@@ -1,0 +1,83 @@
+sws_version: "0.1.0"
+id: payment_recovery
+variables:
+  order_id: "ORD-1001"
+  idempotency_key: "ord-1001-pay-1"
+  amount_minor: 2450
+  currency: "MYR"
+steps:
+  - id: inject_drop_response
+    inject_fault:
+      id: fault_drop_pay_resp
+      resource: payment
+      effect: capture_then_drop_response
+      params:
+        count: 1
+
+  - id: initial_payment_attempt
+    action:
+      actor: cashier
+      operation: submit_payment
+      timeout_ms: 2000
+      args:
+        order_id: "$order_id"
+        idempotency_key: "$idempotency_key"
+        amount_minor: "$amount_minor"
+        currency: "$currency"
+      expect_outcome: outcome_unknown
+
+  - id: restore_payment_fault
+    restore:
+      fault: fault_drop_pay_resp
+
+  - id: retry_payment_same_key
+    action:
+      actor: cashier
+      operation: submit_payment
+      timeout_ms: 2000
+      args:
+        order_id: "$order_id"
+        idempotency_key: "$idempotency_key"
+        amount_minor: "$amount_minor"
+        currency: "$currency"
+      expect_outcome: ok
+
+  - id: print_receipt
+    action:
+      actor: cashier
+      operation: print_receipt
+      timeout_ms: 2000
+      args:
+        order_id: "$order_id"
+        amount_minor: "$amount_minor"
+        currency: "$currency"
+      expect_outcome: ok
+
+  - id: wait_receipt_event
+    wait_for:
+      event: printer.receipt_printed
+      timeout_ms: 2000
+      filter:
+        order_id: "$order_id"
+
+  - id: assert_single_capture
+    assert:
+      source: resource:payment
+      query: captures
+      operator: count_equals
+      expected: 1
+
+  - id: assert_exact_amount
+    assert:
+      source: resource:payment
+      query: captures
+      field: amount_minor
+      operator: sum_equals
+      expected: "$amount_minor"
+
+  - id: assert_single_receipt
+    assert:
+      source: resource:printer
+      query: receipts
+      operator: count_equals
+      expected: 1

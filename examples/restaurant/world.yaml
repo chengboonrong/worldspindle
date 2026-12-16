@@ -1,0 +1,27 @@
+sws_version: "0.1.0"
+metadata:
+  id: restaurant_lab_v01
+  name: Restaurant Lab (v0.1 Single-Actor Synthetic)
+  version: "0.1.0"
+world:
+  seed: 42
+  clock: monotonic
+  isolation: local
+actors:
+  cashier:
+    adapter: synthetic-cashier
+    config:
+      payment_resource: payment
+      printer_resource: printer
+resources:
+  payment:
+    adapter: payment-sandbox
+    config:
+      currency: MYR
+  printer:
+    adapter: synthetic-printer
+    config:
+      encoding: escpos
+scenarios:
+  - scenarios/payment_recovery.yaml
+  - scenarios/payment_duplicate_negative.yaml

@@ -1,0 +1,17 @@
+[package]
+name = "sim-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+sim-spec.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+tracing = "0.1"

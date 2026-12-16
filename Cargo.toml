@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/sim-spec","crates/sim-core","apps/cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+sim-spec = { path = "crates/sim-spec" }
+sim-core = { path = "crates/sim-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "signal"] }
+tempfile = "3"
+
+[profile.dev]
+debug = 0

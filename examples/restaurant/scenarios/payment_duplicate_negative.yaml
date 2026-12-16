@@ -1,0 +1,51 @@
+sws_version: "0.1.0"
+id: payment_duplicate_negative
+variables:
+  order_id: "ORD-1002"
+  first_key: "ord-1002-pay-1"
+  second_key: "ord-1002-pay-2"
+  amount_minor: 2450
+  currency: "MYR"
+steps:
+  - id: inject_drop_response
+    inject_fault:
+      id: fault_drop_pay_resp_neg
+      resource: payment
+      effect: capture_then_drop_response
+      params:
+        count: 1
+
+  - id: initial_payment_attempt
+    action:
+      actor: cashier
+      operation: submit_payment
+      timeout_ms: 2000
+      args:
+        order_id: "$order_id"
+        idempotency_key: "$first_key"
+        amount_minor: "$amount_minor"
+        currency: "$currency"
+      expect_outcome: outcome_unknown
+
+  - id: restore_payment_fault
+    restore:
+      fault: fault_drop_pay_resp_neg
+
+  - id: retry_payment_distinct_key
+    action:
+      actor: cashier
+      operation: submit_payment
+      timeout_ms: 2000
+      args:
+        order_id: "$order_id"
+        idempotency_key: "$second_key"
+        amount_minor: "$amount_minor"
+        currency: "$currency"
+      expect_outcome: ok
+
+  - id: assert_single_capture_must_fail
+    assert:
+      source: resource:payment
+      query: captures
+      operator: count_equals
+      expected: 1

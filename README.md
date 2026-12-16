@@ -1,0 +1,64 @@
+# Worldspindle v0.1.0
+
+A local Rust CLI for testing what happens after a payment commits and the response goes missing. The supplied restaurant world runs a synthetic cashier, payment sandbox and receipt printer in one process. No payment credentials, device SDK, emulator, GPU or container is needed.
+
+Worldspindle implements the v0.1 Simulation World Specification (SWS). The workspace contains sim-spec, sim-core and sim-cli. All three packages have publishing disabled. See [the verification record](VERIFICATION.md) and [the decisions](docs/adr/0001-synthetic-runner.md).
+
+## Run the examples
+
+Install stable Rust with Cargo and a native C toolchain for bundled SQLite. The workspace was exercised with Rust 1.100.1 on Linux x86-64. The initial build downloads packages listed in Cargo.lock. From the extracted project directory run the following commands.
+
+```sh
+cargo build --locked --workspace
+cargo run --locked -p sim-cli -- validate examples/restaurant/world.yaml
+cargo run --locked -p sim-cli -- run examples/restaurant/world.yaml --scenario payment_recovery
+cargo run --locked -p sim-cli -- run examples/restaurant/world.yaml --scenario payment_duplicate_negative
+```
+
+The last command is a deliberate regression and exits 1. Use the scenario ID from the YAML. Add `--out <directory>` after the scenario ID to choose the parent of the fresh run directory. Ctrl+C requests cancellation and cleanup.
+
+| Scenario | Outcome | Captures | Total | Receipts |
+| --- | --- | ---: | ---: | ---: |
+| Same key, original transaction returned | PASS (0) | 1 | MYR 24.50 | 1 |
+| Distinct key, duplicate detected | FAIL (1) | 2 | MYR 49.00 | 0 |
+
+The negative fixture stops after checking the capture count. Its independent ledger snapshot also records the total. The positive fixture checks the amount and receipt count explicitly.
+
+## Inspect evidence
+
+Each completed run prints the location of its report in `runs/<run-id>/`. Use the commands in [VERIFICATION.md](VERIFICATION.md) to generate both reference runs under `evidence/`. The run ID and wall times vary. Compare transaction and receipt IDs, observations, assertion results, cleanup order and statuses when repeating a seeded run.
+
+| File | Contents |
+| --- | --- |
+| report.json | Step outcomes, expected and actual assertions, independent resource snapshots, faults, teardown, errors and SHA-256 digests |
+| events.sqlite | Append-only event records with an increasing integer sequence |
+| events.jsonl | JSON event rows exported in sequence order |
+| receipt-1.bin | Exact synthetic ESC/POS bytes if a receipt was printed |
+| run.lock.json | Input hashes, engine, adapter and runtime versions and evidence hashes |
+
+With the optional SQLite CLI, inspect the transaction ID before and after the retry from inside a run directory.
+
+```sh
+sqlite3 events.sqlite "SELECT sequence, json_extract(event,'$.type'), json_extract(event,'$.payload.transaction_id') FROM events WHERE json_extract(event,'$.type') LIKE 'payment.%' ORDER BY sequence"
+```
+
+## Supported SWS subset
+
+- [World schema](schemas/world.schema.json) and [scenario envelope](schemas/scenario.schema.json) target Draft 2020-12. All listed files validate before provisioning. Static whole-value references preserve integer, string and boolean types. Scalar aliases are checked for cycles. Step contents are decoded into strict Rust types after substitution.
+- One actor references exactly one sandbox and one printer. Resources are leaves, so the allowed graph is acyclic. Optional requirements are a list drawn from `submit_payment`, `print_receipt`, `capture_then_drop_response`, `captures` and `receipts`. Optional application, evidence and environment maps must be empty.
+- The [recovery fixture](examples/restaurant/scenarios/payment_recovery.yaml) demonstrates every primitive. The payment key must be present for submit and absent for print. Use positive integer minor units. The printer formats two decimal places, emits ESC @, ASCII order and amount lines with LF, and GS V 0. There is no TCP endpoint or complete ESC/POS parser.
+- Actions default to expecting `ok`. A single outcome or a list can explicitly allow a dropped response or a sandbox error. Unexpected errors halt the run. A key with different payment data yields an error and leaves the original transaction intact. There is no implicit retry.
+- A wait searches SQLite strictly after the last matched sequence. A miss waits for cancellation or timeout because local adapters finish emitting events before the next step. Journal assertions read all preceding rows. Filters match all specified fields with exact types. Dotted paths and unqualified payload fields are supported.
+- For resource assertions, use `resource:<id>` with `captures` or `receipts`. The runner reads the adapter snapshot directly. Use `equals` with one matching row and a scalar field, `sum_equals` with an integer field, or `count_equals` without a field. An empty sum is zero. Missing or ambiguous equality evidence, invalid sums and otherwise successful runs without assertions are INCONCLUSIVE.
+- Only PASS exits 0 for a run. FAIL exits 1. ERROR, TIMEOUT, CANCELLED, INCONCLUSIVE, UNSUPPORTED and reserved SKIPPED exit 2. Invalid packages and unsupported requirements stop before a run directory is created. Cleanup errors override a successful scenario and are recorded with the failed lease quarantined.
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny --locked check
+```
+
+The last command requires cargo-deny. The [GitHub Actions template](docs/ci/ci.yml) is inactive. To enable it, a maintainer with workflow access can move it to `.github/workflows/ci.yml`. See [security boundaries](SECURITY.md) and [contribution notes](CONTRIBUTING.md). The original design documents describe future versions as well. Android integration is the next milestone. No mobile runtime, UI, external payment integration or multi-actor scheduler is included.

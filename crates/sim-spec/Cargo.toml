@@ -1,0 +1,17 @@
+[package]
+name = "sim-spec"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+jsonschema = { version = "0.66", default-features = false }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
+serde_path_to_error = "0.1"
