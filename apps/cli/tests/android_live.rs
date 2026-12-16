@@ -94,6 +94,63 @@ fn check_files(out: &Path, record: &Value, names: &[&str]) -> PathBuf {
     dir
 }
 
+// On cold boot Android can bring the launcher or system UI to the front even
+// after am start -W returns success. Retry only that readiness check. Every
+// capture must still pass the CLI, evidence and cleanup checks.
+fn capture_settings(target: &str, out: &Path, before: &[String]) -> PathBuf {
+    for attempt in 1..=3 {
+        adb(target, &["shell", "input", "keyevent", "KEYCODE_WAKEUP"]);
+        adb(target, &["shell", "wm", "dismiss-keyguard"]);
+        let launch = adb(
+            target,
+            &[
+                "shell",
+                "am",
+                "start",
+                "-W",
+                "-a",
+                "android.settings.SETTINGS",
+            ],
+        );
+        assert!(launch.contains("Status: ok"), "Settings did not open");
+        let pid = adb(target, &["shell", "pidof", "com.android.settings"]);
+        let pid = pid
+            .trim()
+            .parse::<std::num::NonZeroU32>()
+            .expect("one Settings process");
+        let capture = report(
+            cli(
+                &["capture", "--serial", target, "--pid", &pid.to_string()],
+                out,
+            ),
+            0,
+        );
+        assert_eq!(capture["mode"], "capture");
+        assert_eq!(capture["serial"], target);
+        assert_eq!(capture["logcat_pid"], pid.get());
+        let dir = check_files(out, &capture, &["screen.png", "ui.xml", "logcat.txt"]);
+        let xml = fs::read_to_string(dir.join("ui.xml")).unwrap();
+        assert_eq!(scratch(target), before, "UI dump left a scratch directory");
+        if xml.contains(r#"package="com.android.settings""#) {
+            return dir;
+        }
+        let foreground = if xml.contains(r#"package="com.android.systemui""#) {
+            "system UI"
+        } else if xml.contains("launcher") {
+            "launcher"
+        } else if xml.contains(r#"package="android""#) {
+            "system dialog"
+        } else {
+            "other"
+        };
+        eprintln!("Settings missing on attempt {attempt} (observed {foreground})");
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+    panic!("Settings missing from UI hierarchy after three launches");
+}
+
 #[test]
 #[ignore = "requires ANDROID_HOME and ANDROID_SERIAL for a disposable running AVD"]
 fn live_emulator() {
@@ -131,41 +188,7 @@ fn live_emulator() {
     println!("Testing {target} on Android API {}", api.trim());
     let before = scratch(&target);
 
-    // Settings gives the UI test a stable target independent of launcher setup.
-    let launch = adb(
-        &target,
-        &[
-            "shell",
-            "am",
-            "start",
-            "-W",
-            "-a",
-            "android.settings.SETTINGS",
-        ],
-    );
-    assert!(launch.contains("Status: ok"), "Settings did not open");
-    let pid = adb(&target, &["shell", "pidof", "com.android.settings"]);
-    let pid = pid
-        .trim()
-        .parse::<std::num::NonZeroU32>()
-        .expect("one Settings process");
-    let capture = report(
-        cli(
-            &["capture", "--serial", &target, "--pid", &pid.to_string()],
-            out,
-        ),
-        0,
-    );
-    assert_eq!(capture["mode"], "capture");
-    assert_eq!(capture["serial"], target);
-    assert_eq!(capture["logcat_pid"], pid.get());
-    let dir = check_files(out, &capture, &["screen.png", "ui.xml", "logcat.txt"]);
-    let xml = fs::read_to_string(dir.join("ui.xml")).unwrap();
-    assert!(
-        xml.contains("package=\"com.android.settings\""),
-        "Settings missing from UI hierarchy"
-    );
-    assert_eq!(scratch(&target), before, "UI dump left a scratch directory");
+    let dir = capture_settings(&target, out, &before);
 
     let fallback = report(
         cli(&["mirror", "--serial", &target, "--seconds", "1"], out),
