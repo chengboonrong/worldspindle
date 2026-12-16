@@ -46,6 +46,16 @@ export ANDROID_SERIAL=emulator-5554
 cargo test --locked -p sim-cli --test android_live -- --include-ignored --nocapture
 ```
 
-[The live test](../apps/cli/tests/android_live.rs) requires one matching online emulator. It checks the emulator property and, in CI, API 35. It opens Android Settings, selects its process ID and runs the same CLI used by developers. If the UI tree lacks Settings during startup, it retries the launch up to twice. CLI errors, invalid evidence and cleanup failures fail immediately. The assertions cover the Settings package in the XML, a valid screenshot, a PID-scoped log file, manifest consistency, SHA-256 hashes, and removal of the temporary UI directory. An empty PID-filtered log is allowed. The test also hides scrcpy to verify that mirroring falls back to a screenshot with exit 2. It does not exercise the interactive scrcpy window.
+[The live test](../apps/cli/tests/android_live.rs) requires one matching online emulator. It checks the emulator property and, in CI, API 35. It opens Android Settings, selects its process ID and runs the same CLI used by developers. If the UI tree lacks Settings during startup, it retries the launch up to twice. CLI errors, invalid evidence and cleanup failures fail immediately. The assertions cover the Settings package in the XML, a valid screenshot, a PID-scoped log file, manifest consistency, SHA-256 hashes, and removal of the temporary UI directory. An empty PID-filtered log is allowed. The test also hides scrcpy to verify that mirroring falls back to a screenshot with exit 2.
+
+### Interactive mirror in CI
+
+Both jobs then run the [mirror check](../apps/cli/tests/android_mirror.py) inside a private Xvfb display. CI pins the Linux x86-64 scrcpy 5.1 archive by SHA-256 and uses the Android SDK copy of ADB. The Python helper is only for testing. The CLI remains native Rust.
+
+1. Start the real CLI mirror and compare its visible Settings window with an independent ADB screenshot.
+2. Middle-click inside the mirror to send Home. Check Android window focus against the resolved launcher package. Compare the new window with a fresh device screenshot and reject a frozen image.
+3. Quit through the scrcpy keyboard shortcut and require a clean interactive CLI result. A static fallback fails this check.
+
+The comparison downsamples both frames to 96 × 96 RGB pixels. It allows a mean absolute channel error of 12 out of 255 for scaling and video compression. It rejects low-contrast frames and requires the launcher image to differ from the previous frame by more than the matching error plus 10. Run `python3 apps/cli/tests/android_mirror.py` with Pillow installed to test the comparison offline. The live check depends on the preceding Rust test leaving Settings open. It verifies one navigation action and keyboard quit on the two emulators. Physical devices, arbitrary app gestures and desktop platforms outside Linux are outside this check.
 
 Evidence stays in a temporary directory. The workflow uploads no screenshots, UI XML or logcat data. The test fails if the selected emulator is missing. The ordinary `cargo test --workspace --locked` command skips the live test and runs the offline suite, including the simulated-tool tests for timeouts, cancellation, quota limits, ambiguous targets and cleanup failures.
