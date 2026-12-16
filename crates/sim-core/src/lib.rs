@@ -2,6 +2,7 @@
 mod adapters;
 pub mod android;
 mod journal;
+pub mod lab;
 mod runner;
 pub use runner::run;
 use serde::Serialize;
