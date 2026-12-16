@@ -7,3 +7,7 @@ A package has one world and up to 16 scenarios, each file at most 128 KiB. Each 
 Scenario paths are checked relative to the canonical world directory. Symlinks, parent traversal and absolute names are rejected. Keep the source and output trees under exclusive control throughout a run. These checks do not defend against a local process racing filesystem mutations. The process uses OS file permissions. The output directory is operator-selected. Append-only checks apply to normal database operations. File hashes detect changes relative to a trusted report and provide no signature or identity guarantee.
 
 Report suspected problems privately to the project owner, with a minimal synthetic input, toolchain version and sanitized failure. There is no public security contact yet.
+
+## Android preview
+
+Android diagnostics are explicit CLI operations on disposable test AVDs. Use a trusted SDK, PATH, local ADB server and scrcpy installation. Serial filtering is a selection rule and cannot authenticate a device. Device logs, UI XML and screenshots contain raw data. Never capture private apps or customer sessions. Use a private output directory and exclude it from Git. The default runs directory is ignored. Subprocesses inherit the operator's environment and are not sandboxed.

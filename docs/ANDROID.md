@@ -1,0 +1,42 @@
+# Android diagnostics · v0.2 preview
+
+This branch adds three standalone commands for an **already running local Android Virtual Device (AVD)**. The restaurant SWS runner and its synthetic observations are unchanged. There is no device provisioning, app installation or Android scenario scheduling yet.
+
+## Quick check
+
+Use a disposable test phone or tablet AVD with synthetic data. Start it in Android Studio, wait for it to boot, and unlock it. Install [Android SDK Platform-Tools](https://developer.android.com/tools/adb) locally. The CLI searches `ANDROID_HOME/platform-tools`, `ANDROID_SDK_ROOT/platform-tools`, then absolute directories on PATH. The optional [scrcpy](https://github.com/Genymobile/scrcpy) executable must be on PATH. Only use trusted tools.
+
+```sh
+cargo build --locked --workspace
+cargo run --locked -p sim-cli -- android devices
+```
+
+A successful discovery reports host versions and the emulator serials that ADB can see. An empty list means no target was found. An emulator can appear before Android has finished booting. For the commands below replace `emulator-5554` with the serial of your own test AVD. The CLI requires one matching online emulator and checks its boot property before proceeding. Physical devices and IP addresses are excluded.
+
+```sh
+cargo run --locked -p sim-cli -- android capture --serial emulator-5554
+cargo run --locked -p sim-cli -- android mirror --serial emulator-5554 --seconds 60
+```
+
+**Capture** writes a new private directory under `runs/` or the parent specified with `--out`. Its JSON output gives the path. Each capture contains a decoded-and-checked PNG saved in its original bytes, a parsed UIAutomator XML hierarchy saved in its original bytes, and a JSON manifest of SHA-256 hashes. Capture collects the screen and UI sequentially. A changing screen may differ between them. Secure windows can appear blank.
+
+Logs are opt-in. Add `--pid 123` to capture the last 200 [logcat](https://developer.android.com/tools/logcat) entries for a known test process ID. A PID can be reused. A valid request may return an empty log. Keep captures private since text, screenshots and logs can contain personal data.
+
+**Mirror** launches a separate interactive scrcpy window with keyboard and mouse controls for 1–600 seconds. It requests no audio or automatic clipboard sync. A successful process exit does not verify a rendered frame or any app behavior. When scrcpy is missing or fails to start successfully, the fallback saves a static screenshot and manifest, reports `screenshot_only` and exits 2. Timeout and cancellation do not trigger new captures.
+
+## Runtime checks
+
+| Condition | CLI result |
+| --- | --- |
+| Inventory completed, capture completed or scrcpy exited successfully | JSON and exit 0 |
+| Missing ADB, absent, ambiguous or offline target | UNSUPPORTED and exit 2 |
+| Incomplete boot, invalid data, nonzero command or cleanup failure | ERROR and exit 2 |
+| Deadline or Ctrl+C | TIMEOUT or CANCELLED and exit 2 |
+
+The runner never stops the AVD or the shared ADB server. Commands have a 15-second deadline, with separate five-second limits for scratch directory operations and tool detection, and a 15-second startup allowance for mirroring. UIAutomator writes inside a newly created directory under `/data/local/tmp`. After successful creation the runner attempts to delete only its XML file and that directory on every result, including cancellation. A device disconnect or abrupt termination may leave files behind. Check the reported cleanup error before rerunning.
+
+## Verification on 16 December 2026
+
+Linux x86-64 discovery was exercised with ADB 37.0.4 and scrcpy 5.1. It returned an empty emulator list. Capture against an absent emulator returned UNSUPPORTED with exit 2. This host had neither a running AVD nor KVM. Device-side behavior remains unverified on a live Android runtime.
+
+The Unix CLI tests supply controlled executables to verify target selection, PID filtering, screenshot fallback, hash consistency and cleanup under failures. Core tests cover malformed output, limits, timeout and cancellation. Execute `cargo test --locked --workspace` for all tests. For a live check, use the commands above on a phone and tablet AVD in turn, compare the captured PNG and XML to the visible test screen, verify the manifest hashes, and confirm input in the mirror by navigating a disposable app. Verify the temporary UI directory is gone after capture and cancellation.

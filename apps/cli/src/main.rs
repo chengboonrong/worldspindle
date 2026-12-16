@@ -1,16 +1,23 @@
+mod android;
 use clap::{Parser, Subcommand};
 use sim_core::Status;
 use std::{path::PathBuf, process::ExitCode};
 use tokio::sync::watch;
 
 #[derive(Parser)]
-#[command(version, about = "Worldspindle · local synthetic SWS runner")]
+#[command(
+    version,
+    about = "Worldspindle · local SWS runner and Android diagnostics"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect an already running Android emulator.
+    #[command(subcommand)]
+    Android(android::AndroidCommand),
     /// Validate a world and every listed scenario without provisioning.
     Validate { world: PathBuf },
     /// Run one scenario by ID. Each run writes a fresh directory under --out.
@@ -28,8 +35,14 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let command = Cli::parse().command;
-    let path = match &command {
-        Command::Validate { world } | Command::Run { world, .. } => world,
+    let (path, run) = match command {
+        Command::Android(subcommand) => return android::run(subcommand).await,
+        Command::Validate { world } => (world, None),
+        Command::Run {
+            world,
+            scenario,
+            out,
+        } => (world, Some((scenario, out))),
     };
     let package = match sim_spec::load(path) {
         Ok(p) => p,
@@ -43,7 +56,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Command::Run { scenario, out, .. } = command else {
+    let Some((scenario, out)) = run else {
         println!(
             "VALID {} ({})",
             package.world.metadata.id,

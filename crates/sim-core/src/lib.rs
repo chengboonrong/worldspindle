@@ -1,5 +1,6 @@
 //! Local, single-actor SWS executor.
 mod adapters;
+pub mod android;
 mod journal;
 mod runner;
 pub use runner::run;
