@@ -48,6 +48,20 @@ jobs:
             sudo chmod g+rw /dev/kvm
           fi
           test -r /dev/kvm && test -w /dev/kvm
+      - name: Install isolated display tools and verified scrcpy 5.1
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool scrot python3-pil
+          cd "$RUNNER_TEMP"
+          archive=scrcpy-linux-x86_64-v5.1.tar.gz
+          curl -fsSL --retry 3 --max-time 120 -o "$archive" "https://github.com/Genymobile/scrcpy/releases/download/v5.1/$archive"
+          echo "2baf9aa7ce484f23fea9acde48dc9d339a271c04ba36df301a6741ffa96e769e  $archive" | sha256sum -c -
+          tar -xzf "$archive" --exclude='*/adb'
+          echo "$RUNNER_TEMP/scrcpy-linux-x86_64-v5.1" >> "$GITHUB_PATH"
+      - name: Check frame comparisons and mirror dependencies
+        run: |
+          scrcpy --version
+          /usr/bin/python3 apps/cli/tests/android_mirror.py
       - name: Build the live test before boot
         run: cargo test --locked -p sim-cli --test android_live --no-run
       - name: Boot a disposable AVD and check the CLI
@@ -61,4 +75,6 @@ jobs:
           emulator-boot-timeout: 480
           emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader -camera-back none
           disable-animations: true
-          script: timeout 180s cargo test --locked -p sim-cli --test android_live -- --include-ignored --nocapture
+          script: |
+            timeout 180s cargo test --locked -p sim-cli --test android_live -- --include-ignored --nocapture
+            timeout 135s xvfb-run -a env SDL_VIDEO_DRIVER=x11 SDL_RENDER_DRIVER=software /usr/bin/python3 -u apps/cli/tests/android_mirror.py --live
