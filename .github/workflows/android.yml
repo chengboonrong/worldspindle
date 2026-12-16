@@ -1,0 +1,64 @@
+name: Android emulator tests
+
+on:
+  push:
+    branches: [main, feature/android-v0.2]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  emulator:
+    name: Android 35 / ${{ matrix.profile }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [pixel_5, pixel_tablet]
+    env:
+      WORLDSPINDLE_TEST_API: '35'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Allow the runner user to use KVM
+        run: |
+          test -c /dev/kvm
+          if [[ ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Build the live test before boot
+        run: cargo test --locked -p sim-cli --test android_live --no-run
+      - name: Boot a disposable AVD and check the CLI
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: ${{ matrix.profile }}
+          ram-size: 3072M
+          emulator-boot-timeout: 480
+          emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader -camera-back none
+          disable-animations: true
+          script: timeout 180s cargo test --locked -p sim-cli --test android_live -- --include-ignored --nocapture
