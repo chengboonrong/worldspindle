@@ -76,7 +76,7 @@ cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture andro
 cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture both_platforms_in_one_world
 ```
 
-`WORLDSPINDLE_AVD`, `WORLDSPINDLE_IOS_DEVICE` and `WORLDSPINDLE_BOOT_TIMEOUT_MS` override the AVD name, the simulator device type and the boot limit. The [app actor workflow](../.github/workflows/apps.yml) runs the iOS test on a macOS runner and the Android test on Linux.
+These tests run locally, not in hosted CI. Run them before pushing a change to the device drivers. `WORLDSPINDLE_AVD`, `WORLDSPINDLE_IOS_DEVICE`, `WORLDSPINDLE_BOOT_TIMEOUT_MS` and `WORLDSPINDLE_RUNS_DIR` override the AVD name, the simulator device type and the boot limit, and set where run directories are kept.
 
 ## Limits
 
