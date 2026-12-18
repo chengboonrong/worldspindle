@@ -1,9 +1,9 @@
 //! A world and every listed scenario must validate before any provisioning.
 mod load;
-pub use load::{SpecError, load, token};
+pub use load::{SpecError, load, token, ui_text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 macro_rules! id {
     ($($name:ident),*) => {$(
@@ -31,12 +31,14 @@ pub struct Package {
     pub world: World,
     pub scenarios: BTreeMap<String, Scenario>,
     pub hashes: BTreeMap<String, String>,
+    /// The directory holding the world file. App paths resolve against it.
+    pub root: PathBuf,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct World {
     pub metadata: Metadata,
     pub world: Settings,
-    pub actors: BTreeMap<ActorId, Cashier>,
+    pub actors: BTreeMap<ActorId, Actor>,
     pub resources: BTreeMap<ResourceId, Resource>,
     pub scenarios: Vec<String>,
     #[serde(default)]
@@ -54,12 +56,48 @@ pub struct Settings {
     pub clock: String,
     pub isolation: String,
 }
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Cashier {
-    pub adapter: String,
-    pub config: Links,
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "adapter", content = "config", rename_all = "kebab-case")]
+pub enum Actor {
+    SyntheticCashier(Links),
+    /// A user-supplied APK on a fresh read-only boot of an existing AVD (ADR 0006).
+    AndroidApp(AndroidApp),
+    /// A user-supplied simulator `.app` on a simulator created for the run (ADR 0006).
+    IosApp(IosApp),
 }
-#[derive(Debug, Deserialize, Serialize)]
+impl Actor {
+    pub fn is_device(&self) -> bool {
+        !matches!(self, Self::SyntheticCashier(_))
+    }
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AndroidApp {
+    pub avd: String,
+    /// Package-relative path to the APK.
+    pub apk: String,
+    pub package: String,
+    #[serde(default = "default_boot")]
+    pub boot_timeout_ms: u64,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IosApp {
+    /// A CoreSimulator device type identifier.
+    pub device_type: String,
+    /// A CoreSimulator runtime identifier. The newest compatible one if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Package-relative path to a simulator `.app` bundle.
+    pub app: String,
+    pub bundle_id: String,
+    #[serde(default = "default_boot")]
+    pub boot_timeout_ms: u64,
+}
+fn default_boot() -> u64 {
+    180_000
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Links {
     pub payment_resource: ResourceId,
     pub printer_resource: ResourceId,
@@ -152,9 +190,33 @@ pub struct Action {
     pub operation: Operation,
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
-    pub args: Args,
+    /// Payment and receipt operations only.
+    #[serde(default)]
+    pub args: Option<Args>,
+    /// UI operations other than `launch_app`.
+    #[serde(default)]
+    pub selector: Option<Selector>,
+    /// `type_text` only.
+    #[serde(default)]
+    pub text: Option<String>,
     #[serde(default)]
     pub expect_outcome: Expected,
+}
+impl Action {
+    /// The loader requires arguments for payment and receipt operations.
+    pub fn args(&self) -> &Args {
+        self.args.as_ref().expect("validated payment arguments")
+    }
+}
+/// Exactly one field. `id` is an Android resource ID name or an iOS
+/// accessibility identifier. `text` is the element's visible text.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Selector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 fn default_timeout() -> u64 {
     2000
@@ -164,6 +226,15 @@ fn default_timeout() -> u64 {
 pub enum Operation {
     SubmitPayment,
     PrintReceipt,
+    LaunchApp,
+    Tap,
+    TypeText,
+    WaitForElement,
+}
+impl Operation {
+    pub fn is_ui(self) -> bool {
+        !matches!(self, Self::SubmitPayment | Self::PrintReceipt)
+    }
 }
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

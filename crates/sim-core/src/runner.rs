@@ -1,6 +1,7 @@
 use crate::{
     Error, Report, Result, Status,
     adapters::*,
+    device::{Device, DeviceError},
     journal::{self, Cause, Journal},
     protocol,
 };
@@ -12,8 +13,9 @@ use std::{
     convert::Infallible,
     fs,
     future::poll_fn,
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
+    rc::Rc,
     sync::Arc,
     task::Poll,
     time::Duration,
@@ -30,7 +32,11 @@ struct Runner {
     active: Option<(String, ResourceId)>,
     cancel: watch::Receiver<bool>,
     queues: BTreeMap<ActorId, Mutex<()>>,
+    /// App actors boot in this order after the resources (ADR 0006).
+    apps: Vec<(ActorId, Actor)>,
+    root: PathBuf,
 }
+type Devices = Vec<(ActorId, Rc<Device>)>;
 
 pub async fn run(
     package: &Package,
@@ -67,7 +73,7 @@ impl Runner {
             world_id.clone(),
             actor.cloned(),
         )?;
-        let adapters: BTreeMap<_, _> = registry
+        let mut adapters: BTreeMap<_, _> = registry
             .devices
             .iter()
             .map(|(id, adapter)| {
@@ -77,17 +83,39 @@ impl Runner {
                     "capabilities": adapter.probe_capabilities(),
                     "fidelity": adapter.fidelity()
                 });
-                (id, info)
+                (id.clone(), info)
             })
             .collect();
-        let synthetic = registry
-            .devices
+        let apps: Vec<_> = (world.actors.iter())
+            .filter(|(_, a)| a.is_device())
+            .map(|(id, a)| (id.clone(), a.clone()))
+            .collect();
+        for (id, actor) in &apps {
+            let name = match actor {
+                Actor::IosApp(_) => "ios-app",
+                _ => "android-app",
+            };
+            let info = json!({
+                "name": name,
+                "version": env!("CARGO_PKG_VERSION"),
+                "capabilities": ["launch_app","tap","type_text","wait_for_element","elements"],
+                "fidelity": "real-runtime"
+            });
+            adapters.insert(id.0.clone(), info);
+        }
+        // One label when every part shares it, else "mixed".
+        let kinds: std::collections::BTreeSet<_> = adapters
             .values()
-            .all(|a| a.fidelity() == "synthetic");
+            .map(|a| a["fidelity"].to_string())
+            .collect();
+        let fidelity = match kinds.len() {
+            1 => adapters.values().next().expect("one part")["fidelity"].clone(),
+            _ => json!("mixed"),
+        };
         let manifest = json!({"sws_version":"0.1.0","engine":env!("CARGO_PKG_VERSION"),
             "runtime":{"name":"in-process","version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"sqlite":rusqlite::version()},
             "adapters":adapters,"world":world,"inputs_sha256":package.hashes,
-            "fidelity":if synthetic {"synthetic"} else {"mixed"},"timestamp_unit":"unix_ns"});
+            "fidelity":fidelity,"timestamp_unit":"unix_ns"});
         let report = Report {
             run_id,
             world_id,
@@ -114,28 +142,34 @@ impl Runner {
             queues: (world.actors.keys())
                 .map(|a| (a.clone(), Mutex::new(())))
                 .collect(),
+            apps,
+            root: package.root.clone(),
         })
     }
 
     async fn drive(mut self, scenario: &Scenario) -> Result<Report> {
         let queues = std::mem::take(&mut self.queues);
         let run = RefCell::new(self);
-        let result = {
+        let (result, devices) = {
             let news = run.borrow().journal.news.clone();
             let ctx = Ctx {
                 run: &run,
                 news,
                 queues,
+                devices: RefCell::default(),
             };
-            ctx.schedule(scenario).await
+            let result = ctx.schedule(scenario).await;
+            (result, ctx.devices.into_inner())
         };
-        run.into_inner().finish(result).await
+        run.into_inner().finish(result, devices).await
     }
-    async fn finish(mut self, result: Result<Status>) -> Result<Report> {
+    async fn finish(mut self, result: Result<Status>, devices: Devices) -> Result<Report> {
         match result {
             Ok(s) => self.report.status = s,
             Err(e) => self.error(e),
         }
+        // Apps depend on the servers, so their devices stop first.
+        self.release_devices(devices).await;
         // Stop every server, dependents first, before draining and taking evidence, so
         // no job or event lands after the snapshot. A server that already failed is kept
         // for its cleanup record.
@@ -203,6 +237,54 @@ impl Runner {
             serde_json::to_vec_pretty(&self.report)?,
         )?;
         Ok(self.report)
+    }
+    /// Keeps each device's final screen and UI tree unless the run was
+    /// cancelled, then shuts devices down in reverse boot order.
+    async fn release_devices(&mut self, devices: Devices) {
+        let scratch = self.report.directory.clone();
+        for (id, device) in devices.iter().rev() {
+            if !*self.cancel.borrow() {
+                let evidence = async {
+                    let rows = elements(device).await?;
+                    let png = device.screenshot(&scratch).await?;
+                    Ok::<_, DeviceError>((rows, png))
+                };
+                match evidence.await {
+                    Ok((rows, png)) => {
+                        let ui = serde_json::to_vec_pretty(&rows).expect("JSON rows");
+                        for (name, bytes) in [
+                            (format!("{id}-screen.png"), png),
+                            (format!("{id}-ui.json"), ui),
+                        ] {
+                            match fs::write(scratch.join(&name), &bytes) {
+                                Ok(()) => {
+                                    self.report.artifacts.insert(name, sha256(&bytes));
+                                }
+                                Err(e) => self.error(e),
+                            }
+                        }
+                        self.report
+                            .observations
+                            .insert(id.0.clone(), json!({"elements":rows}));
+                    }
+                    Err(e) => self.error(format!("{id} evidence: {e}")),
+                }
+            }
+            let result = device.shutdown().await;
+            let mut record = json!({"id":id,"ok":result.is_ok(),"quarantined":result.is_err(),
+                "error":result.as_ref().err().map(ToString::to_string)});
+            if let Ok(detail) = result {
+                record["device"] = detail;
+            } else if let Some(e) = record["error"].as_str() {
+                self.error(format!("{id} cleanup: {e}"));
+            }
+            self.report.cleanup.push(record.clone());
+            if let Err(e) =
+                (self.journal).append(Cause::default(), "cleanup.completed", "engine", record)
+            {
+                self.error(e)
+            }
+        }
     }
     fn error(&mut self, e: impl ToString) {
         self.report.status = Status::Error;
@@ -286,8 +368,17 @@ impl Runner {
         self.active = None;
         Ok(Status::Pass)
     }
-    fn assertion(&mut self, cause: Cause<'_>, id: &CommandId, a: &Assertion) -> Result<Status> {
-        let mut rows = if let Some(key) = a.source.strip_prefix("resource:") {
+    /// `ui` holds the elements of a `ui:` source, read before the call.
+    fn assertion(
+        &mut self,
+        cause: Cause<'_>,
+        id: &CommandId,
+        a: &Assertion,
+        ui: Option<Vec<Value>>,
+    ) -> Result<Status> {
+        let mut rows = if let Some(rows) = ui {
+            rows
+        } else if let Some(key) = a.source.strip_prefix("resource:") {
             let snap = self
                 .registry
                 .devices
@@ -338,6 +429,8 @@ struct Ctx<'a> {
     news: Arc<Notify>,
     /// One action at a time per actor, in arrival order.
     queues: BTreeMap<ActorId, Mutex<()>>,
+    /// Booted app devices, in boot order. Cloned out of the cell before use.
+    devices: RefCell<Devices>,
 }
 
 /// The scenario's steps, or one parallel branch.
@@ -363,6 +456,10 @@ impl Ctx<'_> {
         if status != Status::Pass {
             return Ok(status);
         }
+        let status = self.boot().await?;
+        if status != Status::Pass {
+            return Ok(status);
+        }
         let top = Lane {
             branch: None,
             cursor: Cell::new(0),
@@ -378,6 +475,69 @@ impl Ctx<'_> {
             return Ok(Status::Inconclusive);
         }
         Ok(status)
+    }
+
+    /// Boots each app actor's device. A failed boot has already cleaned up.
+    async fn boot(&self) -> Result<Status> {
+        let (apps, root, cancel, run_id) = {
+            let run = self.run.borrow();
+            let r = &run.report;
+            (
+                run.apps.clone(),
+                run.root.clone(),
+                run.cancel.clone(),
+                r.run_id.0.clone(),
+            )
+        };
+        for (id, actor) in &apps {
+            if *cancel.borrow() {
+                return Ok(Status::Cancelled);
+            }
+            let booted = Device::boot(id, actor, &root, &run_id, cancel.clone()).await;
+            let mut run = self.run.borrow_mut();
+            match booted {
+                Ok((device, info)) => {
+                    self.devices
+                        .borrow_mut()
+                        .push((id.clone(), Rc::new(device)));
+                    run.report.manifest["runtimes"][&id.0] = info.clone();
+                    let record = json!({"id":id,"runtime":info});
+                    (run.journal).append(
+                        Cause::default(),
+                        "provision.completed",
+                        "engine",
+                        record,
+                    )?;
+                }
+                Err(DeviceError::Cancelled) => return Ok(Status::Cancelled),
+                Err(e) => {
+                    // A boot that could not clean up leaves a device behind.
+                    // That is quarantined and fails the run, even when cancelled.
+                    if let DeviceError::Leaked { cleanup, .. } = &e {
+                        let record = json!({"id":id,"ok":false,"quarantined":true,"error":cleanup});
+                        run.report.cleanup.push(record.clone());
+                        (run.journal).append(
+                            Cause::default(),
+                            "cleanup.completed",
+                            "engine",
+                            record,
+                        )?;
+                    }
+                    let record = json!({"id":id,"error":e.to_string()});
+                    (run.journal).append(Cause::default(), "provision.failed", "engine", record)?;
+                    return Err(Error::Adapter(format!("{id}: {e}")));
+                }
+            }
+        }
+        Ok(Status::Pass)
+    }
+    fn device(&self, id: &ActorId) -> Rc<Device> {
+        let devices = self.devices.borrow();
+        let (_, device) = devices
+            .iter()
+            .find(|(d, _)| d == id)
+            .expect("booted app actor");
+        device.clone()
     }
 
     /// Runs steps in order. Returns the lane's status and whether it stopped early.
@@ -624,6 +784,7 @@ impl Ctx<'_> {
         outcome: &Cell<Option<Outcome>>,
     ) -> Result<Status> {
         match &step.primitive {
+            Primitive::Action(a) if a.operation.is_ui() => self.ui(a, cause, outcome).await,
             Primitive::Action(a) => self.action(a, cause, outcome).await,
             Primitive::InjectFault(f) => {
                 let mut run = self.run.borrow_mut();
@@ -658,7 +819,21 @@ impl Ctx<'_> {
                 }
                 news.await;
             },
-            Primitive::Assert(a) => self.run.borrow_mut().assertion(cause, &step.id, a),
+            Primitive::Assert(a) => {
+                let ui = match a.source.strip_prefix("ui:") {
+                    Some(actor) => {
+                        let actor = ActorId(actor.into());
+                        let _turn = self.queues[&actor].lock().await;
+                        let device = self.device(&actor);
+                        let rows = elements(&device)
+                            .await
+                            .map_err(|e| Error::Adapter(e.to_string()))?;
+                        Some(rows)
+                    }
+                    None => None,
+                };
+                self.run.borrow_mut().assertion(cause, &step.id, a, ui)
+            }
             Primitive::Barrier(b) => {
                 let gates = lane.gates.expect("barriers belong to branches");
                 let released = {
@@ -756,6 +931,90 @@ impl Ctx<'_> {
             _ => Status::Fail,
         })
     }
+}
+
+impl Ctx<'_> {
+    /// A UI operation on an app actor. Selectors wait for exactly one match
+    /// within the step deadline. More than one match is an error.
+    async fn ui(
+        &self,
+        a: &Action,
+        cause: Cause<'_>,
+        outcome: &Cell<Option<Outcome>>,
+    ) -> Result<Status> {
+        let _turn = self.queues[&a.actor].lock().await;
+        let device = self.device(&a.actor);
+        let accepted = json!({"operation":a.operation,"selector":a.selector});
+        (self.run.borrow_mut().journal).append(cause, "action.accepted", &a.actor.0, accepted)?;
+        let done = async {
+            let target = match &a.selector {
+                Some(selector) => Some(find(&device, selector).await?),
+                None => None,
+            };
+            match (a.operation, target) {
+                (Operation::LaunchApp, _) => device.launch().await,
+                (Operation::Tap, Some(e)) => device.tap(e.center()).await,
+                (Operation::TypeText, Some(e)) => {
+                    device.tap(e.center()).await?;
+                    device
+                        .type_text(a.text.as_deref().unwrap_or_default())
+                        .await
+                }
+                _ => Ok(()),
+            }
+        };
+        let result = match done.await {
+            Ok(()) => Outcome::Ok,
+            Err(DeviceError::Cancelled) => Outcome::Cancelled,
+            Err(e) => {
+                let out = match e {
+                    DeviceError::Ambiguous(_) => Outcome::Error,
+                    _ => Outcome::RuntimeUnavailable,
+                };
+                if !a.expect_outcome.allows(out) {
+                    let mut run = self.run.borrow_mut();
+                    run.report.errors.push(format!("{}: {e}", a.actor));
+                }
+                out
+            }
+        };
+        outcome.set(Some(result));
+        let completed =
+            json!({"operation":a.operation,"outcome":result,"expected":a.expect_outcome});
+        (self.run.borrow_mut().journal).append(cause, "action.completed", &a.actor.0, completed)?;
+        Ok(match result {
+            Outcome::Cancelled => Status::Cancelled,
+            Outcome::RuntimeUnavailable => Status::Error,
+            _ if a.expect_outcome.allows(result) => Status::Pass,
+            Outcome::Error => Status::Error,
+            _ => Status::Fail,
+        })
+    }
+}
+
+/// Polls until exactly one element matches. The caller's deadline bounds it.
+async fn find(
+    device: &Device,
+    selector: &Selector,
+) -> std::result::Result<crate::device::Element, DeviceError> {
+    loop {
+        let mut found: Vec<_> = (device.elements().await?)
+            .into_iter()
+            .filter(|e| e.matches(selector))
+            .collect();
+        match found.len() {
+            1 => return Ok(found.remove(0)),
+            0 => tokio::time::sleep(Duration::from_millis(250)).await,
+            n => return Err(DeviceError::Ambiguous(n)),
+        }
+    }
+}
+
+async fn elements(device: &Device) -> std::result::Result<Vec<Value>, DeviceError> {
+    Ok((device.elements().await?)
+        .into_iter()
+        .map(|e| serde_json::to_value(e).expect("element JSON"))
+        .collect())
 }
 
 /// Journals protocol events as servers emit them, so waits in any branch see them.

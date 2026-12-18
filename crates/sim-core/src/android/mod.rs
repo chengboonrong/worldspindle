@@ -2,7 +2,7 @@
 mod process;
 
 use crate::journal::wall_ns;
-use process::{Tools, discover};
+use process::{Tools, command, discover};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -110,6 +110,33 @@ impl Android {
             },
         })
     }
+    /// For the app driver: emulator path, the adb server's serials, and
+    /// commands that share this ADB environment.
+    pub(crate) fn emulator(&self) -> Result<PathBuf> {
+        discover("emulator").ok_or(Error::Missing)
+    }
+    pub(crate) async fn serials(&self) -> Result<Vec<String>> {
+        Ok(self
+            .inventory()
+            .await?
+            .into_iter()
+            .map(|e| e.serial)
+            .collect())
+    }
+    pub(crate) fn command(&self, exe: &Path) -> tokio::process::Command {
+        command(exe, &self.tools.adb)
+    }
+    pub(crate) async fn adb_run(
+        &self,
+        args: &[&str],
+        limit: u64,
+        deadline: Duration,
+        cancellable: bool,
+    ) -> Result<Vec<u8>> {
+        (self.tools)
+            .run(&self.tools.adb, args, limit, deadline, cancellable)
+            .await
+    }
     async fn inventory(&self) -> Result<Vec<Emulator>> {
         devices(
             &self
@@ -166,7 +193,7 @@ impl Android {
         }))
     }
 
-    async fn screenshot(&self, id: &str) -> Result<Vec<u8>> {
+    pub(crate) async fn screenshot(&self, id: &str) -> Result<Vec<u8>> {
         let bytes = self
             .tools
             .adb(&["-s", id, "exec-out", "screencap", "-p"], 16 * MIB)
@@ -176,7 +203,7 @@ impl Android {
         Ok(bytes)
     }
 
-    async fn ui(&self, id: &str) -> Result<Vec<u8>> {
+    pub(crate) async fn ui(&self, id: &str) -> Result<Vec<u8>> {
         // Acquire a unique directory before writing. Never remove paths owned by another run.
         let dir = format!(
             "/data/local/tmp/worldspindle-{}-{}",
@@ -306,7 +333,7 @@ impl Android {
     }
 }
 
-fn validate_png(bytes: &[u8]) -> Result<()> {
+pub(crate) fn validate_png(bytes: &[u8]) -> Result<()> {
     let invalid = |_| Error::Invalid("PNG");
     let mut reader = png::Decoder::new(Cursor::new(bytes))
         .read_info()

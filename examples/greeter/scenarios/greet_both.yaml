@@ -1,0 +1,25 @@
+sws_version: "0.1.0"
+id: greet_both
+steps:
+  - id: greet_on_both
+    parallel:
+      on_failure: wait_all
+      branches:
+        - id: android
+          steps:
+            - {id: a_launch, action: {actor: android, operation: launch_app, timeout_ms: 30000}}
+            - {id: a_type, action: {actor: android, operation: type_text, selector: {id: name}, text: Ada, timeout_ms: 20000}}
+            - {id: a_ready, barrier: {name: both_typed, timeout_ms: 60000}}
+            - {id: a_greet, action: {actor: android, operation: tap, selector: {id: greet}, timeout_ms: 20000}}
+            - {id: a_wait, action: {actor: android, operation: wait_for_element, selector: {text: "Hello, Ada"}, timeout_ms: 20000}}
+        - id: ios
+          steps:
+            - {id: i_launch, action: {actor: ios, operation: launch_app, timeout_ms: 30000}}
+            - {id: i_type, action: {actor: ios, operation: type_text, selector: {id: name}, text: Grace, timeout_ms: 20000}}
+            - {id: i_ready, barrier: {name: both_typed, timeout_ms: 60000}}
+            - {id: i_greet, action: {actor: ios, operation: tap, selector: {id: greet}, timeout_ms: 20000}}
+            - {id: i_wait, action: {actor: ios, operation: wait_for_element, selector: {text: "Hello, Grace"}, timeout_ms: 20000}}
+  - id: android_greeting
+    assert: {source: "ui:android", query: elements, filter: {id: greeting}, field: text, operator: equals, expected: "Hello, Ada"}
+  - id: ios_greeting
+    assert: {source: "ui:ios", query: elements, filter: {id: greeting}, field: text, operator: equals, expected: "Hello, Grace"}

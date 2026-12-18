@@ -1,0 +1,72 @@
+name: App actor tests
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apps-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: iOS simulator app actor
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install idb 1.7.8 companion and 1.7.7 client
+        run: |
+          brew tap facebook/fb
+          brew install facebook/fb/idb-companion
+          test "$(brew list --versions idb-companion)" = "idb-companion 1.7.8"
+          pipx install fb-idb==1.7.7
+      - name: Pick an iPhone device type for the newest installed runtime
+        run: |
+          device=$(xcrun simctl list devices available -j | /usr/bin/python3 -I -c '
+          import json, sys
+          runtimes = json.load(sys.stdin)["devices"]
+          ios = sorted((r for r in runtimes if ".iOS-" in r), key=lambda r: [int(p) for p in r.split(".iOS-")[1].split("-")])
+          print(next(d["deviceTypeIdentifier"] for d in runtimes[ios[-1]] if "iPhone" in d["name"]))')
+          echo "WORLDSPINDLE_IOS_DEVICE=$device" >> "$GITHUB_ENV"
+          echo "$device"
+      - run: cargo test --locked -p sim-cli --test device_live --no-run
+      - name: Run the Greeter scenarios on a fresh simulator
+        env:
+          WORLDSPINDLE_BOOT_TIMEOUT_MS: '480000'
+        run: cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture ios_greeter_end_to_end
+
+  android:
+    name: Android emulator app actor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Allow the runner user to use KVM
+        run: |
+          test -c /dev/kvm
+          if [[ ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Install SDK packages and create the AVD
+        run: |
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$tools/sdkmanager" --licenses > /dev/null
+          "$tools/sdkmanager" emulator platform-tools "platforms;android-35" "build-tools;35.0.0" \
+            "system-images;android-35;google_apis;x86_64" > /dev/null
+          echo no | "$tools/avdmanager" create avd -n worldspindle_phone \
+            -k "system-images;android-35;google_apis;x86_64" -d pixel_5
+      - run: cargo test --locked -p sim-cli --test device_live --no-run
+      - name: Run the Greeter scenarios on a fresh read-only boot
+        env:
+          WORLDSPINDLE_BOOT_TIMEOUT_MS: '480000'
+        run: timeout 1500s cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture android_greeter_end_to_end

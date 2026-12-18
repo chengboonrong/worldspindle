@@ -61,34 +61,124 @@
       "minProperties": 1,
       "maxProperties": 8,
       "additionalProperties": {
-        "type": "object",
-        "properties": {
-          "adapter": {
-            "const": "synthetic-cashier"
-          },
-          "config": {
+        "oneOf": [
+          {
             "type": "object",
             "properties": {
-              "payment_resource": {
-                "type": "string",
-                "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+              "adapter": {
+                "const": "synthetic-cashier"
               },
-              "printer_resource": {
-                "type": "string",
-                "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+              "config": {
+                "type": "object",
+                "properties": {
+                  "payment_resource": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+                  },
+                  "printer_resource": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "payment_resource",
+                  "printer_resource"
+                ]
               }
             },
             "additionalProperties": false,
             "required": [
-              "payment_resource",
-              "printer_resource"
+              "adapter",
+              "config"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "adapter": {
+                "const": "android-app"
+              },
+              "config": {
+                "type": "object",
+                "properties": {
+                  "avd": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+                  },
+                  "apk": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "package": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+                  },
+                  "boot_timeout_ms": {
+                    "type": "integer",
+                    "minimum": 10000,
+                    "maximum": 600000
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "avd",
+                  "apk",
+                  "package"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "adapter",
+              "config"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "adapter": {
+                "const": "ios-app"
+              },
+              "config": {
+                "type": "object",
+                "properties": {
+                  "device_type": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+                  },
+                  "runtime": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+                  },
+                  "app": {
+                    "type": "string",
+                    "maxLength": 256
+                  },
+                  "bundle_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+                  },
+                  "boot_timeout_ms": {
+                    "type": "integer",
+                    "minimum": 10000,
+                    "maximum": 600000
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "device_type",
+                  "app",
+                  "bundle_id"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "adapter",
+              "config"
             ]
           }
-        },
-        "additionalProperties": false,
-        "required": [
-          "adapter",
-          "config"
         ]
       }
     },
@@ -98,7 +188,7 @@
         "type": "string",
         "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
       },
-      "minProperties": 2,
+      "minProperties": 0,
       "maxProperties": 8,
       "additionalProperties": {
         "oneOf": [

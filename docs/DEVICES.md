@@ -1,0 +1,83 @@
+# App actors on emulators and simulators
+
+Worldspindle can boot an Android emulator or an iOS simulator, install your app, drive its UI from a scenario, and check the result against the device's own accessibility tree. See [ADR 0006](adr/0006-app-actors.md) for the design.
+
+## Host setup (macOS on Apple Silicon)
+
+**Android.** Install the Android SDK with the emulator, platform tools, build tools 35.0.0 and platform 35, and set `ANDROID_HOME`. Create an AVD once. The runner boots it read-only, so runs never change it.
+
+```sh
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+"$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n worldspindle_phone \
+  -k "system-images;android-36.1;google_apis_playstore;arm64-v8a" -d pixel_7
+```
+
+Any installed system image works. Check that `emulator -avd worldspindle_phone` boots from your terminal first. A process that cannot use the hypervisor fails with `hvf is not enabled` or `mprotect failed: Permission denied`.
+
+**iOS.** Install Xcode with an iOS simulator runtime, then idb:
+
+```sh
+brew tap facebook/fb && brew install facebook/fb/idb-companion
+uv tool install fb-idb   # or: pipx install fb-idb
+```
+
+`idb` and `idb_companion` must be on `PATH`. The runner creates a fresh simulator for each run, sets an English locale and a US keyboard, and deletes the simulator and its idb companion afterwards.
+
+## Run the example
+
+The fixture apps build from source into `examples/greeter/apps/`, which Git ignores:
+
+```sh
+examples/greeter/app-src/android/build.sh examples/greeter/apps/greeter.apk
+examples/greeter/app-src/ios/build.sh examples/greeter/apps/Greeter.app
+
+cargo run --locked -p sim-cli -- run examples/greeter/world-ios.yaml --scenario greet
+cargo run --locked -p sim-cli -- run examples/greeter/world-android.yaml --scenario greet
+cargo run --locked -p sim-cli -- run examples/greeter/world-both.yaml --scenario greet_both
+```
+
+`greet` passes. `greet_wrong_name_negative` fails on purpose and exits 1. The same scenario file runs on both platforms because both worlds name their actor `phone`.
+
+## Test your own app
+
+Copy a world, point it at your build, and write steps against your app's identifiers:
+
+```yaml
+actors:
+  phone:
+    adapter: android-app
+    config: {avd: worldspindle_phone, apk: apps/my-app.apk, package: com.example.app}
+  tablet:
+    adapter: ios-app
+    config:
+      device_type: com.apple.CoreSimulator.SimDeviceType.iPad-Air-13-inch-M3
+      app: apps/MyApp.app          # a simulator build
+      bundle_id: com.example.app
+      # runtime: com.apple.CoreSimulator.SimRuntime.iOS-27-0  (newest if absent)
+      # boot_timeout_ms: 180000
+```
+
+- `launch_app` starts the app fresh.
+- `tap`, `type_text` and `wait_for_element` take `selector: {id: ...}` or `selector: {text: ...}`. An `id` is an Android resource ID name, such as `login` for `com.example.app:id/login`, or an iOS `accessibilityIdentifier`. A selector waits for exactly one match within `timeout_ms`, and several matches are an error.
+- `assert` with `source: "ui:<actor>"` and `query: elements` reads the live tree. Rows have `id`, `text`, `enabled` and `frame`.
+- Typed and matched text may use letters, digits, space and `_.,@-`.
+
+List device types with `xcrun simctl list devicetypes` and runtimes with `xcrun simctl list runtimes`. Use a simulator build of your app (`-sdk iphonesimulator`), not a device build.
+
+## Evidence
+
+Each run directory keeps `<actor>-screen.png` and `<actor>-ui.json` from just before teardown. `run.lock.json` records the app's SHA-256 and the device runtime. The cleanup record says whether the emulator exited on request, or that the simulator and its companion are gone.
+
+## Live tests
+
+```sh
+cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture ios_greeter_end_to_end
+cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture android_greeter_end_to_end
+cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture both_platforms_in_one_world
+```
+
+`WORLDSPINDLE_AVD`, `WORLDSPINDLE_IOS_DEVICE` and `WORLDSPINDLE_BOOT_TIMEOUT_MS` override the AVD name, the simulator device type and the boot limit. The [app actor workflow](../.github/workflows/apps.yml) runs the iOS test on a macOS runner and the Android test on Linux.
+
+## Limits
+
+No scroll, swipe, clear, back button or system dialog handling yet. No device logs in evidence. Boots are sequential. Physical devices are out of scope.

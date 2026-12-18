@@ -25,7 +25,7 @@ fn native_integer_and_allowed_outcomes() {
     let Primitive::Action(a) = &p.scenarios["payment_recovery"].steps[1].primitive else {
         panic!()
     };
-    assert_eq!(a.args.amount_minor, 2450);
+    assert_eq!(a.args().amount_minor, 2450);
     assert!(a.expect_outcome.allows(sim_spec::Outcome::OutcomeUnknown));
 }
 #[test]
@@ -341,4 +341,203 @@ fn every_actor_is_wired() {
     assert!(validate(&world, &only_a).is_err());
     let eight = world.replacen("  t0:", "  t0x:", 1).replace("  t8:\n    adapter: synthetic-cashier\n    config:\n      payment_resource: payment\n      printer_resource: printer\n", "");
     assert!(validate(&eight, &case(json!([pay("a1", "t1")]))).is_ok());
+}
+
+const APP_WORLD: &str = r#"sws_version: "0.1.0"
+metadata: {id: apps, name: Apps, version: "0.1.0"}
+world: {seed: 1, clock: monotonic, isolation: local}
+actors:
+  droid:
+    adapter: android-app
+    config: {avd: worldspindle_phone, apk: apps/app.apk, package: dev.app}
+  iphone:
+    adapter: ios-app
+    config: {device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro, app: apps/App.app, bundle_id: dev.app}
+resources: {}
+scenarios: [case.yaml]
+"#;
+const APP_CASE: &str = r#"sws_version: "0.1.0"
+id: case
+variables: {who: Ada}
+steps:
+  - {id: launch, action: {actor: droid, operation: launch_app}}
+  - {id: type_name, action: {actor: iphone, operation: type_text, selector: {id: name}, text: $who}}
+  - {id: press, action: {actor: droid, operation: tap, selector: {text: Greet}}}
+  - {id: seen, action: {actor: iphone, operation: wait_for_element, selector: {text: "Hello, Ada"}}}
+  - {id: check, assert: {source: "ui:droid", query: elements, filter: {id: greeting}, field: text, operator: equals, expected: "Hello, Ada"}}
+"#;
+fn app_package(world: &str, case: &str) -> Result<sim_spec::Package, SpecError> {
+    let tmp = tempfile::tempdir().unwrap();
+    let apps = tmp.path().join("apps");
+    fs::create_dir_all(apps.join("App.app/Frameworks")).unwrap();
+    fs::write(apps.join("app.apk"), b"apk").unwrap();
+    fs::write(apps.join("App.app/App"), b"binary").unwrap();
+    fs::write(apps.join("App.app/Frameworks/lib"), b"lib").unwrap();
+    fs::write(tmp.path().join("outside.apk"), b"apk").unwrap();
+    fs::write(tmp.path().join("world.yaml"), world).unwrap();
+    fs::write(tmp.path().join("case.yaml"), case).unwrap();
+    load(tmp.path().join("world.yaml"))
+}
+
+#[test]
+fn app_actors_hash_their_builds() {
+    let p = app_package(APP_WORLD, APP_CASE).unwrap();
+    assert_eq!(p.hashes["apps/app.apk"], sim_spec::sha256(b"apk"));
+    let bundle = p.hashes["apps/App.app"].clone();
+    // Any file in the bundle changes the digest.
+    let changed = {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("apps");
+        fs::create_dir_all(apps.join("App.app/Frameworks")).unwrap();
+        fs::write(apps.join("app.apk"), b"apk").unwrap();
+        fs::write(apps.join("App.app/App"), b"binary").unwrap();
+        fs::write(apps.join("App.app/Frameworks/lib"), b"lib2").unwrap();
+        fs::write(tmp.path().join("world.yaml"), APP_WORLD).unwrap();
+        fs::write(tmp.path().join("case.yaml"), APP_CASE).unwrap();
+        load(tmp.path().join("world.yaml")).unwrap().hashes["apps/App.app"].clone()
+    };
+    assert_ne!(bundle, changed);
+    let Primitive::Action(a) = &p.scenarios["case"].steps[1].primitive else {
+        panic!()
+    };
+    assert_eq!(a.text.as_deref(), Some("Ada"));
+}
+
+#[test]
+fn invalid_app_worlds() {
+    for (old, new) in [
+        ("apk: apps/app.apk", "apk: ../app.apk"),
+        ("apk: apps/app.apk", "apk: /tmp/app.apk"),
+        ("apk: apps/app.apk", "apk: apps/missing.apk"),
+        ("apk: apps/app.apk", "apk: apps/App.app"),
+        ("app: apps/App.app", "app: apps/app.apk"),
+        ("apk: apps/app.apk", "apk: apps/.hidden.apk"),
+        ("avd: worldspindle_phone", "avd: 'my phone'"),
+        ("package: dev.app}", "package: 'dev.app;reboot'}"),
+        ("bundle_id: dev.app", "bundle_id: dev/app"),
+        ("bundle_id: dev.app", "bundle_id: -dev.app"),
+        ("package: dev.app}", "package: -dev.app}"),
+        (
+            "device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
+            "device_type: 'iPhone 18 Pro'",
+        ),
+        (
+            "bundle_id: dev.app}",
+            "bundle_id: dev.app, runtime: 'iOS 27'}",
+        ),
+        (
+            "package: dev.app}",
+            "package: dev.app, boot_timeout_ms: 5000}",
+        ),
+        ("package: dev.app}", "package: dev.app, shell: x}"),
+        ("adapter: ios-app", "adapter: ios-device"),
+    ] {
+        let world = APP_WORLD.replace(old, new);
+        assert_ne!(world, APP_WORLD, "{old}");
+        assert!(app_package(&world, APP_CASE).is_err(), "{new}")
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn app_paths_reject_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let apps = tmp.path().join("apps");
+    fs::create_dir_all(apps.join("App.app")).unwrap();
+    fs::write(tmp.path().join("real.apk"), b"apk").unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("real.apk"), apps.join("app.apk")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", apps.join("App.app/link")).unwrap();
+    fs::write(tmp.path().join("world.yaml"), APP_WORLD).unwrap();
+    fs::write(tmp.path().join("case.yaml"), APP_CASE).unwrap();
+    let err = load(tmp.path().join("world.yaml")).unwrap_err().to_string();
+    assert!(err.contains("symlinks"), "{err}");
+    fs::remove_file(apps.join("app.apk")).unwrap();
+    fs::write(apps.join("app.apk"), b"apk").unwrap();
+    let err = load(tmp.path().join("world.yaml")).unwrap_err().to_string();
+    assert!(err.contains("links"), "{err}");
+}
+
+#[test]
+fn invalid_ui_steps() {
+    for (old, new) in [
+        // Each UI operation takes exactly the fields it needs.
+        (
+            "operation: launch_app}",
+            "operation: launch_app, selector: {id: x}}",
+        ),
+        ("operation: tap, selector: {text: Greet}", "operation: tap"),
+        (
+            "selector: {text: Greet}",
+            "selector: {id: greet, text: Greet}",
+        ),
+        ("selector: {text: Greet}", "selector: {}"),
+        ("selector: {text: Greet}", "selector: {xpath: '//x'}"),
+        ("text: $who", "text: 'Ada; reboot'"),
+        ("text: $who", "text: 'Ada $HOME'"),
+        ("text: $who", "text: ''"),
+        (", text: $who", ""),
+        (
+            "operation: tap, selector: {text: Greet}",
+            "operation: tap, selector: {text: Greet}, text: x",
+        ),
+        ("selector: {id: name}", "selector: {id: 'a b'}"),
+        ("text: $who", "text: '--help'"),
+        // Payment operations and arguments belong to cashiers.
+        (
+            "operation: launch_app}",
+            "operation: submit_payment, args: {order_id: o, amount_minor: 1, currency: MYR, idempotency_key: k}}",
+        ),
+        (
+            "operation: launch_app}",
+            "operation: launch_app, args: {order_id: o, amount_minor: 1, currency: MYR}}",
+        ),
+        // UI sources name an app actor and the elements query.
+        ("source: \"ui:droid\"", "source: \"ui:nobody\""),
+        ("query: elements", "query: captures"),
+        ("source: \"ui:droid\"", "source: \"resource:droid\""),
+        (
+            "actor: droid, operation: launch_app",
+            "actor: ghost, operation: launch_app",
+        ),
+    ] {
+        let case = APP_CASE.replace(old, new);
+        assert_ne!(case, APP_CASE, "{old}");
+        assert!(app_package(APP_WORLD, &case).is_err(), "{new}")
+    }
+}
+
+#[test]
+fn ui_and_payment_operations_stay_with_their_actor_kinds() {
+    // A restaurant world with an app actor next to the cashier. Each added step
+    // is valid in every respect except the actor kind it targets.
+    let tmp = tempfile::tempdir().unwrap();
+    let world = WORLD
+        .replace("  - scenarios/payment_duplicate_negative.yaml", "")
+        .replace("scenarios/", "")
+        .replace(
+            "resources:",
+            "  phone:\n    adapter: android-app\n    config: {avd: worldspindle_phone, apk: app.apk, package: dev.app}\nresources:",
+        );
+    fs::write(tmp.path().join("world.yaml"), &world).unwrap();
+    fs::write(tmp.path().join("app.apk"), b"apk").unwrap();
+    let check = |extra: &str| {
+        let case = format!("{}\n{extra}", CASE.trim_end());
+        fs::write(tmp.path().join("payment_recovery.yaml"), case).unwrap();
+        load(tmp.path().join("world.yaml"))
+    };
+    check("").expect("the mixed world itself is valid");
+    check("  - {id: phone_ok, action: {actor: phone, operation: tap, selector: {id: x}}}")
+        .expect("a UI step on the app actor is valid");
+    for extra in [
+        "  - {id: x1, action: {actor: cashier, operation: tap, selector: {id: x}}}",
+        "  - {id: x2, action: {actor: cashier, operation: launch_app}}",
+        "  - {id: x3, action: {actor: phone, operation: print_receipt, args: {order_id: ORD-1, amount_minor: 1, currency: MYR}}}",
+        "  - {id: x4, assert: {source: \"ui:cashier\", query: elements, operator: count_equals, expected: 1}}",
+    ] {
+        let err = check(extra).unwrap_err().to_string();
+        assert!(
+            err.contains("UI operations need") || err.contains("assertion source"),
+            "{extra}: {err}"
+        );
+    }
 }

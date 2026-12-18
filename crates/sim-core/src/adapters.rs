@@ -108,6 +108,7 @@ impl Adapter for CashierAdapter {
         Ok(Reply::Forward(match a.operation {
             Operation::SubmitPayment => self.payment.clone(),
             Operation::PrintReceipt => self.printer.clone(),
+            _ => return Err(AdapterError::Unsupported),
         }))
     }
     fn observe(&self) -> Option<Snapshot> {
@@ -178,7 +179,7 @@ impl Adapter for Payment {
     }
     fn execute(&mut self, req: Request<'_>) -> Result<Reply> {
         match req {
-            Request::Action(a) if a.operation == Operation::SubmitPayment => self.submit(&a.args),
+            Request::Action(a) if a.operation == Operation::SubmitPayment => self.submit(a.args()),
             Request::Inject(f)
                 if self.fault.is_none() && f.effect == "capture_then_drop_response" =>
             {
@@ -229,7 +230,7 @@ impl Adapter for Printer {
         if a.operation != Operation::PrintReceipt {
             return Err(AdapterError::Unsupported);
         }
-        let args = &a.args;
+        let args = a.args();
         let amount = args.amount_minor;
         let raw = escpos(args);
         let receipt = Receipt {
@@ -310,8 +311,11 @@ impl Registry {
         let mut order: Vec<_> = world.resources.iter().collect();
         order.sort_by_key(|(_, r)| matches!(r, Resource::TcpFaultProxy { .. }));
         let mut order: Vec<String> = order.into_iter().map(|(id, _)| id.0.clone()).collect();
-        for (actor, cashier) in &world.actors {
-            let links = &cashier.config;
+        // App actors run on devices outside the registry (ADR 0006).
+        for (actor, kind) in &world.actors {
+            let Actor::SyntheticCashier(links) = kind else {
+                continue;
+            };
             devices.insert(
                 actor.0.clone(),
                 Box::new(CashierAdapter {

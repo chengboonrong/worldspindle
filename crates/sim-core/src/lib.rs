@@ -1,8 +1,10 @@
 //! Local SWS executor.
 mod adapters;
 pub mod android;
+mod device;
 mod journal;
 pub mod lab;
+mod process;
 mod protocol;
 mod runner;
 pub use runner::run;

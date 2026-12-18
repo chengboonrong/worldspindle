@@ -3,3 +3,4 @@
 /evidence/
 .env
 .env.*
+/examples/greeter/apps/

@@ -112,3 +112,43 @@ A v0.3 binary built from `360e5c4` and the new binary each ran the four single-a
 An independent read-only review found no blocking defects and four low findings. Halts seen in one wakeup are blamed in declaration order. `barrier.broken` has no causation. A dropped action has no closing event. A barrier party can time out at the instant of release. All four are now documented in SWS and ADR 0005 instead of changed. The review also noted that every wake rescans the journal after the cursor, which the code now marks as a known ceiling. The repeats ran before these edits, which touched documentation and one code comment.
 
 Not covered: Windows hosts, repeat runs on Linux, busy journals or load beyond the example, cargo-deny (not installed locally; no dependencies were added), real app actors, and the customer and kitchen story from the PRD.
+
+# First MVP slice · App actors on Android emulators and iOS simulators · 18 December 2026
+
+Checked on macOS 27.3 arm64 with Rust and Cargo 1.100.0, Xcode 27.2 with the iOS 27.0 simulator runtime, Android emulator 37.2.12 and idb 1.7.8 (companion) with client 1.7.7, against [ADR 0006](docs/adr/0006-app-actors.md).
+
+| Command | Observed result |
+| --- | --- |
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 73 passed, 0 failed, 4 ignored live tests (the v0.2 Android test and three new device tests) |
+| sim-core library suite, 60 repeats | 0 failures |
+| sim-cli tests, 20 repeats | 0 failures |
+| `sim-cli run examples/greeter/world-ios.yaml --scenario greet`, 8 repeats, then 5 more after the review fixes | PASS every time, exit 0. Each run created, used and deleted its own simulator |
+| `sim-cli run examples/greeter/world-ios.yaml --scenario greet_wrong_name_negative` | Expected FAIL, exit 1, observed `Hello, Ada` against an expected `Hello, Bob` |
+| `cargo test -p sim-cli --test device_live -- --ignored ios_greeter_end_to_end`, before and after the review fixes | Passed both times in about 120 s: builds the app from source, runs both scenarios, finds no simulator or idb companion left |
+| `cargo test -p sim-cli --test device_live -- --ignored android_greeter_end_to_end` | Not run. See below |
+
+**Android emulators could not boot on this host from the agent session.** Both the headless and the windowed emulator reported `hvf is not enabled on this aarch64 host` and `qemu_mprotect__osdep: mprotect failed: Permission denied`, although `emulator -accel-check` reported Hypervisor.Framework as usable and both QEMU binaries carry the hypervisor and JIT entitlements. The session runs under Orca's agent host, which appears to deny hypervisor use to its children. The iOS simulator is unaffected because CoreSimulator boots devices through its own launchd service. The Android driver is covered by unit tests for UIAutomator parsing, launcher validation and selectors, by the runner tests through a fake device, and by the [app actor workflow](.github/workflows/apps.yml), which has not run yet because nothing has been pushed. The fixture APK built from source with build tools 35.0.0, and its activity tree was not inspected on a device.
+
+Two real-runtime problems were found and fixed on the way:
+
+- A new simulator copied the host's Zhuyin input source, so `idb ui text Ada` typed `Aㄎ ㄇ`. The runner now sets an English locale and a US keyboard on each simulator before installing the app.
+- In 2 of the first 6 iOS runs, typing failed with `The simulator's accessibility service named no frontmost application`, because `simctl launch` returns before the app is in front. `launch_app` now ends only when idb can read the tree, retrying for about 10 seconds. The next 8 runs and the live test all passed. The failure was found because failed tools now report the last line of their stderr.
+
+idb starts one `idb_companion` per simulator and never stops it, even after the simulator is deleted. Probing left five running. They were stopped, and teardown now stops the companion for its own UDID and checks that it is gone.
+
+Each new rule was checked by breaking it and confirming a test failed: ambiguous selectors, the tap before typing, devices stopping before resources, quarantine of a device that will not stop, no steps after a failed boot, `ui:` assertions reading the live tree, final evidence, the text alphabet, links inside bundles, selectors with two fields, UI operations on cashiers, `ui:` sources on cashiers, and the launcher component check. The first pass showed that two loader tests passed for the wrong reason, because the edited steps failed other rules first, and one negative world case failed only on a YAML comment. Those tests were rewritten. The `outside package` check for app paths is unreachable, because the component rules reject `..`, absolute paths and symlinks first, as for scenario paths.
+
+The PR #4 binary built from `f37d2f2` and the new binary each ran the six restaurant scenarios three times. Exit codes, statuses, report keys, steps, journal event types with `actor_id` and `causation_id`, the manifest's world, adapters and fidelity, assertions and cleanup matched in every run.
+
+An independent read-only review found no shell injection path, no runner borrow held across an await and no parity break. It confirmed four defects, all now fixed with tests that fail when the fix is removed:
+
+- A boot that failed and then could not clean up dropped the cleanup error, so a leaked device was never reported. It is now quarantined and fails the run, even when the boot was cancelled.
+- A failed Android boot could send `emu kill` to another instance that had taken the port. Shutdown now skips an emulator that already exited, and confirms that ADB no longer lists the serial.
+- An ambiguous match that the scenario expected still added to `errors`.
+- A tool that overflowed its output limit was reported as a timeout after the full deadline. stderr now drains on its own task and keeps a 4 KiB tail, and overflow is reported at once. A test caught that the first version kept the head of stderr rather than its last line.
+
+Following its open questions, `simctl create` is no longer cancellable, because a create killed midway may still finish. Typed text, packages and bundle IDs may not start with `-`, which a tool would read as an option. iOS boot uses one `bootstatus -b` call within `boot_timeout_ms`. Install and Android preparation after boot have their own limits. Not addressed: whether CoreSimulatorService finishes a create whose client timed out after 60 seconds, and whether a force-killed Android launcher leaves QEMU running. The ADB check above catches the second case as a quarantined cleanup.
+
+Not covered: live Android runs (blocked here, pending CI), the `world-both.yaml` scenario for the same reason, hosted macOS CI, Windows and Linux hosts for iOS (unsupported), physical devices, scrolling, clearing text, system dialogs, device logs, cancellation during a live boot, and apps other than the fixture. cargo-deny is not installed locally, and no Rust dependencies were added.

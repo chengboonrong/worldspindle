@@ -543,7 +543,7 @@ pub(crate) async fn call(addr: SocketAddr, a: &Action) -> Outcome {
     };
     if a.operation == Operation::PrintReceipt {
         let sent = async {
-            stream.write_all(&escpos(&a.args)).await?;
+            stream.write_all(&escpos(a.args())).await?;
             stream.shutdown().await
         };
         return if sent.await.is_ok() {
@@ -552,7 +552,7 @@ pub(crate) async fn call(addr: SocketAddr, a: &Action) -> Outcome {
             Outcome::Error
         };
     }
-    let body = serde_json::to_vec(&a.args).expect("typed arguments serialize");
+    let body = serde_json::to_vec(a.args()).expect("typed arguments serialize");
     let mut request = format!(
         "POST /payments HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -781,6 +781,8 @@ mod tests {
             operation,
             timeout_ms: 1000,
             args: serde_json::from_str(PAY).unwrap(),
+            selector: None,
+            text: None,
             expect_outcome: Expected::default(),
         };
         let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
