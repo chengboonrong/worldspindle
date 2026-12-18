@@ -79,10 +79,12 @@ impl App {
         simctl(&["bootstatus", &self.udid, "-b"], boot, cancel.clone())
             .await
             .map_err(Error::tool("simctl bootstatus"))?;
+        // Preferences written before the first boot are overwritten by it, and
+        // the first process spawned in a fresh device can be slow on CI hosts.
         for pref in PREFS {
             let mut args = vec!["spawn", &self.udid, "defaults", "write", "NSGlobalDomain"];
             args.extend_from_slice(pref);
-            simctl(&args, Duration::from_secs(30), cancel.clone())
+            simctl(&args, boot, cancel.clone())
                 .await
                 .map_err(Error::tool("simctl spawn defaults"))?;
         }

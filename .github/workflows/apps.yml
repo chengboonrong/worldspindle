@@ -45,6 +45,9 @@ jobs:
     name: Android emulator app actor
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    env:
+      # avdmanager and the emulator otherwise disagree about where AVDs live.
+      ANDROID_AVD_HOME: ${{ github.workspace }}/../avd
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,8 +66,10 @@ jobs:
           yes | "$tools/sdkmanager" --licenses > /dev/null
           "$tools/sdkmanager" emulator platform-tools "platforms;android-35" "build-tools;35.0.0" \
             "system-images;android-35;google_apis;x86_64" > /dev/null
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$tools/avdmanager" create avd -n worldspindle_phone \
             -k "system-images;android-35;google_apis;x86_64" -d pixel_5
+          ls "$ANDROID_AVD_HOME"
       - run: cargo test --locked -p sim-cli --test device_live --no-run
       - name: Run the Greeter scenarios on a fresh read-only boot
         env:
