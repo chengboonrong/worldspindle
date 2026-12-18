@@ -73,6 +73,47 @@ fn invalid_scenarios() {
         assert!(validate(WORLD, &CASE.replace(old, new)).is_err(), "{new}")
     }
 }
+#[test]
+fn protocol_wiring() {
+    const WORLD: &str = include_str!("../../../examples/restaurant-protocol/world.yaml");
+    const CASE: &str =
+        include_str!("../../../examples/restaurant-protocol/scenarios/payment_recovery.yaml");
+    assert!(validate(WORLD, CASE).is_ok());
+    for (old, new) in [
+        ("upstream: payment", "upstream: printer"),
+        ("upstream: payment", "upstream: payment_link"),
+        ("upstream: payment", "upstream: missing"),
+        (
+            "payment_resource: payment_link",
+            "payment_resource: printer",
+        ),
+        (
+            "printer_resource: printer",
+            "printer_resource: payment_link",
+        ),
+        ("config: {}", "config: {port: 9100}"),
+    ] {
+        assert!(validate(&WORLD.replace(old, new), CASE).is_err(), "{new}")
+    }
+    for (old, new) in [
+        (
+            "effect: drop_response",
+            "effect: capture_then_drop_response",
+        ),
+        ("resource: payment_link", "resource: payment"),
+        ("resource: payment_link", "resource: printer"),
+        ("source: resource:printer", "source: resource:payment_link"),
+        ("query: captures", "query: receipts"),
+    ] {
+        assert!(validate(WORLD, &CASE.replace(old, new)).is_err(), "{new}")
+    }
+    // The sandbox keeps its service-level fault behind the network link.
+    let direct = CASE.replace(
+        "resource: payment_link\n      effect: drop_response",
+        "resource: payment\n      effect: capture_then_drop_response",
+    );
+    assert!(validate(WORLD, &direct).is_ok());
+}
 #[cfg(unix)]
 #[test]
 fn symlink_escape() {

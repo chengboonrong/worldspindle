@@ -16,10 +16,10 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_JOB: usize = 64 * 1024;
-const MAX_JOBS: usize = 64;
-const MAX_HEADERS: usize = 8192;
-const DEADLINE: Duration = Duration::from_secs(5);
+pub(crate) const MAX_JOB: usize = 64 * 1024;
+pub(crate) const MAX_JOBS: usize = 64;
+pub(crate) const MAX_HEADERS: usize = 8192;
+pub(crate) const DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum LabError {
@@ -38,16 +38,16 @@ pub enum LabError {
 }
 
 #[derive(Serialize)]
-struct Receipt {
+pub(crate) struct Receipt {
     file: String,
-    bytes: usize,
-    sha256: String,
-    preview: String,
-    complete_preview: bool,
-    cuts: usize,
+    pub bytes: usize,
+    pub sha256: String,
+    pub preview: String,
+    pub complete_preview: bool,
+    pub cuts: usize,
 }
 
-fn inspect(data: &[u8], index: usize) -> Receipt {
+pub(crate) fn inspect(data: &[u8], index: usize) -> Receipt {
     let mut record = Receipt {
         file: format!("job-{index:03}.bin"),
         bytes: data.len(),
@@ -154,11 +154,12 @@ async fn request(stream: &mut TcpStream) -> io::Result<Result<Route, u16>> {
     Ok(Err(431))
 }
 
-async fn reply(client: &mut TcpStream, status: u16, body: Value) -> io::Result<()> {
+pub(crate) async fn reply(client: &mut TcpStream, status: u16, body: Value) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
         _ => "Bad Request",

@@ -20,6 +20,25 @@ curl -i http://127.0.0.1:41003/health
 
 The lab ends on Ctrl+C or after 1–600 seconds. Stop clients before ending the run. Incomplete jobs are discarded. The final JSON line points to the local manifest under `runs/` or `--out`. If a listener fails, the CLI still writes the manifest and exits 2 with an error that names it. The manifest includes receipt previews and may contain private input. This is a standalone loopback check. See [ADR 0003](docs/adr/0003-loopback-lab.md) for network and fidelity limits.
 
+## v0.3 · Protocol resources in scenarios
+
+The [protocol world](examples/restaurant-protocol/world.yaml) runs the v0.1 recovery story over loopback sockets. The cashier posts JSON through `payment_link`, a scoped fault proxy in front of an HTTP payment sandbox, and prints ESC/POS bytes to a TCP printer. See [ADR 0004](docs/adr/0004-protocol-resources.md).
+
+```sh
+cargo run --locked -p sim-cli -- run examples/restaurant-protocol/world.yaml --scenario payment_recovery
+cargo run --locked -p sim-cli -- run examples/restaurant-protocol/world.yaml --scenario payment_duplicate_negative
+```
+
+As in v0.1, the first passes and the second fails on purpose with two captures. `drop_response` loses the first reply after the sandbox commits, so the cashier sees `outcome_unknown`. The same-key retry reconciles the original transaction. The printer records the job itself, and `wait_for: printer.job_received` waits for it. Endpoints appear in `provision.completed` events. Every listener closes at cleanup.
+
+| Adapter | Config | Fault effect | Assertion query | Events |
+| --- | --- | --- | --- | --- |
+| `http-payment-sandbox` | `currency` | `capture_then_drop_response` | `captures` | `payment.captured`, `payment.reconciled`, `payment.conflict`, `payment.request_rejected` |
+| `escpos-tcp-printer` | `{}` | none | `receipts` | `printer.job_received`, `printer.job_rejected` |
+| `tcp-fault-proxy` | `upstream`, an `http-payment-sandbox` | `drop_response` | none | `proxy.response_dropped` |
+
+The cashier's payment link may name a sandbox or a proxy to one. Its printer link may name either printer. A world declares up to eight resources. Server events keep their own `occurred_at` and leave `causation_id` empty. Each server stops after 256 connections per run and journals a `quota_exhausted` event. General HTTP route mocks and app actors are not in scenarios yet.
+
 ## v0.1 synthetic runner
 
 A local Rust CLI for testing what happens after a payment commits and the response goes missing. The supplied restaurant world runs a synthetic cashier, payment sandbox and receipt printer in one process. No payment credentials, device SDK, emulator, GPU or container is needed.
@@ -68,7 +87,7 @@ sqlite3 events.sqlite "SELECT sequence, json_extract(event,'$.type'), json_extra
 
 - [World schema](schemas/world.schema.json) and [scenario envelope](schemas/scenario.schema.json) target Draft 2020-12. All listed files validate before provisioning. Static whole-value references preserve integer, string and boolean types. Scalar aliases are checked for cycles. Step contents are decoded into strict Rust types after substitution.
 - One actor references exactly one sandbox and one printer. Resources are leaves, so the allowed graph is acyclic. Optional requirements are a list drawn from `submit_payment`, `print_receipt`, `capture_then_drop_response`, `captures` and `receipts`. Optional application, evidence and environment maps must be empty.
-- The [recovery fixture](examples/restaurant/scenarios/payment_recovery.yaml) demonstrates every primitive. The payment key must be present for submit and absent for print. Use positive integer minor units. The printer formats two decimal places, emits ESC @, ASCII order and amount lines with LF, and GS V 0. There is no TCP endpoint or complete ESC/POS parser.
+- The [recovery fixture](examples/restaurant/scenarios/payment_recovery.yaml) demonstrates every primitive. The payment key must be present for submit and absent for print. Use positive integer minor units. The printer formats two decimal places, emits ESC @, ASCII order and amount lines with LF, and GS V 0. The synthetic printer has no TCP endpoint, and there is no complete ESC/POS parser.
 - Actions default to expecting `ok`. A single outcome or a list can explicitly allow a dropped response or a sandbox error. Unexpected errors halt the run. A key with different payment data yields an error and leaves the original transaction intact. There is no implicit retry.
 - A wait searches SQLite strictly after the last matched sequence. A miss waits for cancellation or timeout because local adapters finish emitting events before the next step. Journal assertions read all preceding rows. Filters match all specified fields with exact types. Dotted paths and unqualified payload fields are supported.
 - For resource assertions, use `resource:<id>` with `captures` or `receipts`. The runner reads the adapter snapshot directly. Use `equals` with one matching row and a scalar field, `sum_equals` with an integer field, or `count_equals` without a field. An empty sum is zero. Missing or ambiguous equality evidence, invalid sums and otherwise successful runs without assertions are INCONCLUSIVE.

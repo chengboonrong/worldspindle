@@ -27,6 +27,12 @@ Versioned YAML validated in **two passes**:
 
 Deferred primitives (v0.4+): `parallel`, `barrier`, `branch`, `repeat`, `capture`, `checkpoint`.
 
+## Resource adapters
+- **v0.1 in-process**: `payment-sandbox` (`currency`), `synthetic-printer` (`encoding: escpos`).
+- **v0.3 loopback protocol** ([ADR 0004](docs/adr/0004-protocol-resources.md)): `http-payment-sandbox` (`currency`), `escpos-tcp-printer` (`{}`), `tcp-fault-proxy` (`upstream`, which must name an `http-payment-sandbox`).
+- **Fault effects**: `capture_then_drop_response` on either payment sandbox; `drop_response` on `tcp-fault-proxy`, scoped to traffic sent through it.
+- **Assertion queries**: `captures` on payment sandboxes, `receipts` on printers.
+
 ## Operators and outcomes
 - **v0.1 operators**: `equals`, `count_equals`, `sum_equals`.
 - **Deferred operators**: `exists`, numeric comparisons, `eventually`, `always` (with observation coverage).
