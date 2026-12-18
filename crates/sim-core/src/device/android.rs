@@ -30,6 +30,7 @@ impl App {
     pub async fn boot(
         spec: &sim_spec::AndroidApp,
         apk: &Path,
+        log: &Path,
         cancel: watch::Receiver<bool>,
     ) -> Result<(Self, Value)> {
         let android = Android::discover(cancel.clone()).map_err(|_| Error::Missing("adb"))?;
@@ -43,8 +44,8 @@ impl App {
             .args(["-read-only", "-no-snapshot", "-no-boot-anim", "-no-audio"])
             .arg("-no-window")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(open_log(log)?))
+            .stderr(Stdio::from(open_log(log)?))
             .kill_on_drop(true);
         let child = command
             .spawn()
@@ -55,7 +56,7 @@ impl App {
             component: String::new(),
             child: RefCell::new(Some(child)),
         };
-        match app.prepare(spec, apk, cancel).await {
+        match app.prepare(spec, apk, log, cancel).await {
             Ok((component, info)) => Ok((Self { component, ..app }, info)),
             Err(e) => Err(e.after_cleanup(app.shutdown().await)),
         }
@@ -65,6 +66,7 @@ impl App {
         &self,
         spec: &sim_spec::AndroidApp,
         apk: &Path,
+        log: &Path,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(String, Value)> {
         let deadline = Instant::now() + Duration::from_millis(spec.boot_timeout_ms);
@@ -72,7 +74,7 @@ impl App {
             if let Some(status) =
                 (self.child.borrow_mut().as_mut()).and_then(|c| c.try_wait().ok().flatten())
             {
-                return Err(Error::Exited(status.code()));
+                return Err(Error::Exited(status.code(), last_line(log)));
             }
             // An emulator that is still starting is not yet an ADB device.
             if let Ok(out) = self.shell(&["getprop", "sys.boot_completed"]).await
@@ -209,6 +211,21 @@ impl App {
             format!("{} is still listed by adb", self.serial),
         ))
     }
+}
+
+/// The emulator's own output, kept in the run directory for diagnosis.
+fn open_log(path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| Error::Tool("emulator log", e.to_string()))
+}
+fn last_line(path: &Path) -> String {
+    let text = std::fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let line = text.lines().map(str::trim).rfind(|l| !l.is_empty());
+    line.unwrap_or("no output").chars().take(300).collect()
 }
 
 /// The first even console port whose console and ADB ports are both free and

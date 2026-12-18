@@ -24,8 +24,8 @@ pub(crate) enum DeviceError {
     Tool(&'static str, String),
     #[error("invalid {0} output")]
     Invalid(&'static str),
-    #[error("emulator exited during boot (code {0:?})")]
-    Exited(Option<i32>),
+    #[error("emulator exited during boot (code {0:?}): {1}")]
+    Exited(Option<i32>, String),
     #[error("boot did not finish within boot_timeout_ms")]
     BootTimeout,
     #[error("no free emulator console port between 5554 and 5680")]
@@ -109,13 +109,20 @@ impl Device {
         actor: &Actor,
         root: &Path,
         run: &str,
+        run_dir: &Path,
         cancel: watch::Receiver<bool>,
     ) -> Result<(Self, Value)> {
         match actor {
             #[cfg(test)]
             Actor::AndroidApp(a) if a.avd.starts_with("fake") => fake::Fake::boot(a),
             Actor::AndroidApp(a) => {
-                let (app, info) = android::App::boot(a, &root.join(&a.apk), cancel).await?;
+                let (app, info) = android::App::boot(
+                    a,
+                    &root.join(&a.apk),
+                    &run_dir.join(format!("{id}-emulator.log")),
+                    cancel,
+                )
+                .await?;
                 Ok((Self::Android(app), info))
             }
             Actor::IosApp(a) => {

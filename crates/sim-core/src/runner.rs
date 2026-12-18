@@ -479,7 +479,7 @@ impl Ctx<'_> {
 
     /// Boots each app actor's device. A failed boot has already cleaned up.
     async fn boot(&self) -> Result<Status> {
-        let (apps, root, cancel, run_id) = {
+        let (apps, root, cancel, run_id, dir) = {
             let run = self.run.borrow();
             let r = &run.report;
             (
@@ -487,13 +487,14 @@ impl Ctx<'_> {
                 run.root.clone(),
                 run.cancel.clone(),
                 r.run_id.0.clone(),
+                r.directory.clone(),
             )
         };
         for (id, actor) in &apps {
             if *cancel.borrow() {
                 return Ok(Status::Cancelled);
             }
-            let booted = Device::boot(id, actor, &root, &run_id, cancel.clone()).await;
+            let booted = Device::boot(id, actor, &root, &run_id, &dir, cancel.clone()).await;
             let mut run = self.run.borrow_mut();
             match booted {
                 Ok((device, info)) => {

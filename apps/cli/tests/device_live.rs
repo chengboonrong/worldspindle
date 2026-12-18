@@ -129,7 +129,7 @@ fn no_simulator_left(report: &Value) {
 fn ios_greeter_end_to_end() {
     let pkg = package("ios", "Greeter.app");
     let (code, report) = run(pkg.path(), "world-ios.yaml", "greet");
-    assert_eq!(code, 0);
+    assert_eq!(code, 0, "errors: {}", report["errors"]);
     check_pass(&report, &["phone"]);
     no_simulator_left(&report);
     let (code, report) = run(pkg.path(), "world-ios.yaml", "greet_wrong_name_negative");
