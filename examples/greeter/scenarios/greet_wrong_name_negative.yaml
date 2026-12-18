@@ -3,7 +3,7 @@ id: greet_wrong_name_negative
 # Expected to FAIL: the app greets Ada, and the assertion expects Bob.
 steps:
   - id: launch
-    action: {actor: phone, operation: launch_app, timeout_ms: 30000}
+    action: {actor: phone, operation: launch_app, timeout_ms: 60000}
   - id: type_name
     action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada, timeout_ms: 20000}
   - id: press_greet
