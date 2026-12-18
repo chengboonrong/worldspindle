@@ -41,7 +41,7 @@ Versioned YAML validated in **two passes**:
   - `selector` is required except for `launch_app`, and has exactly one of `id` (an Android resource ID name or an iOS accessibility identifier) or `text` (visible text). It waits for exactly one matching element within `timeout_ms`. Several matches end the step with outcome `error`.
   - `type_text` requires `text`, taps its element, then types. Typed and matched text uses letters, digits, space and `_.,@-`, up to 128 characters.
   - `launch_app` stops a running instance first and ends when the app is in front.
-- `assert` with `source: ui:<actor>` and `query: elements` reads the device's accessibility tree when the step runs. Rows have `id`, `text`, `enabled` and `frame`.
+- `assert` with `source: ui:<actor>` and `query: elements` reads the device's accessibility tree when the step runs, within 30 seconds rather than the usual 2. Rows have `id`, `text`, `enabled` and `frame`.
 
 Deferred primitives: `branch`, `repeat`, `capture`, `checkpoint`.
 

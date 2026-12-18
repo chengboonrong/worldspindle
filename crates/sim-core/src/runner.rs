@@ -585,6 +585,8 @@ impl Ctx<'_> {
             Primitive::WaitFor(w) => w.timeout_ms,
             Primitive::Action(a) => a.timeout_ms,
             Primitive::Barrier(b) => b.timeout_ms,
+            // Reading a device's UI tree can take seconds on a busy host.
+            Primitive::Assert(a) if a.source.starts_with("ui:") => 30_000,
             _ => 2000,
         };
         let deadline = start + Duration::from_millis(timeout);

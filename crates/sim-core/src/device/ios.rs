@@ -161,7 +161,8 @@ impl App {
         let file = scratch.join(format!("screen-{}.png", self.udid));
         let path = file.to_str().ok_or(Error::Invalid("scratch path"))?;
         let args = ["io", &self.udid, "screenshot", "--type=png", path];
-        simctl(&args, Duration::from_secs(30), Some(self.cancel.clone()))
+        // Slow on hosted macOS runners, where rendering is in software.
+        simctl(&args, Duration::from_secs(120), Some(self.cancel.clone()))
             .await
             .map_err(Error::tool("simctl screenshot"))?;
         let bytes = std::fs::read(&file).map_err(|e| Error::Tool("read screenshot", e.to_string()));
