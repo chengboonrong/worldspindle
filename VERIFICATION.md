@@ -86,3 +86,27 @@ The repeats exposed a flaky teardown check inherited from the lab preview. At `a
 A second independent review of this fix agreed with the diagnosis. It found that the retry cannot catch a listener closed just after a run returns, which the old single probe also caught only by chance. A new runner test now checks the rule itself. One test server reports whether its task is still running when evidence is read. A second server that has already failed must be quarantined. The test failed when evidence was collected before servers stopped, and again when server errors were ignored. On Linux, where ports are assigned at random, `dead_upstream_never_passes` keeps a small chance per run that another socket reuses its freed port.
 
 Not covered: Windows hosts, repeat runs and evidence checks on Linux, cargo-deny (not installed locally; no dependencies were added), real apps or emulators calling these endpoints, and general HTTP route mocks.
+
+# v0.4 multi-actor scheduler · 18 December 2026
+
+Checked on macOS 27.3 arm64 with Rust and Cargo 1.100.0 against [ADR 0005](docs/adr/0005-parallel-scheduler.md).
+
+| Command | Observed result |
+| --- | --- |
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 54 passed, 0 failed, 1 ignored live Android test. Twelve tests are new |
+| sim-core library suite, 60 repeats | 0 failures |
+| CLI test, 20 repeats | 0 failures |
+| `sim-cli run examples/restaurant-tills/world.yaml --scenario payment_recovery` | PASS, exit 0, two captures totalling 4250 and two receipts |
+| `sim-cli run examples/restaurant-tills/world.yaml --scenario payment_duplicate_negative` | Expected FAIL, exit 1, three captures totalling 6700 |
+
+In the passing run both tills' payments were accepted (journal rows 13 and 15) before either completed (row 18), so the branches overlapped. Till A's reply was dropped after the sandbox committed. The barrier released only after till B's payment completed, and till A's same-key retry reconciled. The SQLite journal passed its integrity check with as many rows as the JSONL export. The CLI test checks branch statuses, the cleanup order of tills, links, printer and sandbox, artifact digests, and that no idempotency key appears in any artifact.
+
+Each new rule was checked by breaking it and confirming its test failed. In the runner this covered the per-actor queue, barrier waits, breaking barriers on a halt, blame for the first halt, `fail_fast`, the cursor after a block, failed assertions that continue, records for dropped steps, actor attribution, a join that polls one branch at a time, and the protocol-event pump. In the loader it covered the step limit, nesting, duplicate branch IDs, faults in several branches, barriers named by one branch, barrier cycles, top-level barriers and the wiring of every actor. The first loader pass found a negative test that failed for the wrong reason, and a repeated-barrier rule that the cycle check already covered. The test was fixed and the rule removed.
+
+A v0.3 binary built from `360e5c4` and the new binary each ran the four single-actor example scenarios three times. Event types and order, `actor_id`, `causation_id`, provenance, report keys, step records, statuses, faults, assertions and cleanup order matched in every run.
+
+An independent read-only review found no blocking defects and four low findings. Halts seen in one wakeup are blamed in declaration order. `barrier.broken` has no causation. A dropped action has no closing event. A barrier party can time out at the instant of release. All four are now documented in SWS and ADR 0005 instead of changed. The review also noted that every wake rescans the journal after the cursor, which the code now marks as a known ceiling. The repeats ran before these edits, which touched documentation and one code comment.
+
+Not covered: Linux and Windows runs of the new tests (hosted CI has not run this revision), busy journals or load beyond the example, cargo-deny (not installed locally; no dependencies were added), real app actors, and the customer and kitchen story from the PRD.
