@@ -391,7 +391,7 @@ async fn protocol_world_recovers_over_loopback_and_closes_endpoints() {
         .collect();
     assert_eq!(endpoints.len(), 3);
     for addr in endpoints {
-        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        crate::assert_refused(addr).await;
     }
 }
 #[tokio::test]
@@ -413,6 +413,7 @@ async fn dead_upstream_never_passes() {
         .unwrap()
         .local_addr()
         .unwrap();
+    crate::assert_refused(closed).await;
     let upstream = protocol::Endpoint::default();
     upstream.set(closed).unwrap();
     let link = protocol::Proxy::new(

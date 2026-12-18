@@ -76,7 +76,8 @@ pub struct Report {
 /// Fails unless `addr` refuses a connection within about a second. A closed
 /// listener lingers while a child spawned by another test thread holds a copy
 /// of its descriptor: until the child's exec, or its exit if the spawn landed
-/// before close-on-exec was set.
+/// before close-on-exec was set. Late closes are caught by the runner test
+/// `servers_stop_before_evidence_and_failures_are_kept`.
 #[cfg(test)]
 pub(crate) async fn assert_refused(addr: std::net::SocketAddr) {
     for _ in 0..50 {

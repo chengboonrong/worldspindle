@@ -684,7 +684,7 @@ mod tests {
             ["payment.captured", "payment.reconciled", "payment.conflict"]
         );
         stop(&mut pay).await;
-        assert!(TcpStream::connect(addr).await.is_err());
+        crate::assert_refused(addr).await;
     }
 
     #[tokio::test]
@@ -743,7 +743,7 @@ mod tests {
         stop(&mut link).await;
         stop(&mut pay).await;
         for addr in [direct, via] {
-            assert!(TcpStream::connect(addr).await.is_err());
+            crate::assert_refused(addr).await;
         }
     }
 
@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(snap.view["rejected_jobs"], 1);
         stop(&mut printer).await;
         assert!(printer.observe().unwrap().raw.is_empty());
-        assert!(TcpStream::connect(addr).await.is_err());
+        crate::assert_refused(addr).await;
     }
 
     #[tokio::test]
@@ -787,6 +787,7 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
+        crate::assert_refused(closed).await;
         for op in [Operation::SubmitPayment, Operation::PrintReceipt] {
             assert_eq!(call(closed, &action(op)).await, Outcome::RuntimeUnavailable);
         }
@@ -833,6 +834,6 @@ mod tests {
             printer.observe().unwrap().view["rejected_jobs"],
             MAX_EXCHANGES
         );
-        assert!(TcpStream::connect(addr).await.is_err());
+        crate::assert_refused(addr).await;
     }
 }
