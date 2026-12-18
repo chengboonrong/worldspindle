@@ -8,6 +8,8 @@
 //! - `android_*` needs ANDROID_HOME with build-tools 35.0.0, platform 35 and an
 //!   AVD. `WORLDSPINDLE_AVD` overrides its name (default `worldspindle_phone`).
 //! - `WORLDSPINDLE_BOOT_TIMEOUT_MS` raises the boot limit for slow hosts.
+//! - `WORLDSPINDLE_RUNS_DIR` keeps run directories there instead of in the
+//!   temporary package, so CI can upload them.
 use serde_json::Value;
 use std::{
     env, fs,
@@ -66,7 +68,7 @@ fn package(app_src: &str, app: &str) -> tempfile::TempDir {
 
 /// Runs one scenario and returns the exit code and report.
 fn run(pkg: &Path, world: &str, scenario: &str) -> (i32, Value) {
-    let out = pkg.join("runs");
+    let out = env::var_os("WORLDSPINDLE_RUNS_DIR").map_or_else(|| pkg.join("runs"), PathBuf::from);
     let output = Command::new(env!("CARGO_BIN_EXE_sim-cli"))
         .args(["run", world, "--scenario", scenario, "--out"])
         .arg(&out)
@@ -87,8 +89,21 @@ fn run(pkg: &Path, world: &str, scenario: &str) -> (i32, Value) {
     (output.status.code().unwrap(), report)
 }
 
+/// Status, errors and each step's result, for failure messages.
+fn summary(report: &Value) -> String {
+    let steps: Vec<String> = (report["steps"].as_array().into_iter().flatten())
+        .map(|s| format!("{} {} {}", s["id"], s["status"], s["outcome"]))
+        .collect();
+    format!(
+        "status {} errors {} steps [{}]",
+        report["status"],
+        report["errors"],
+        steps.join(", ")
+    )
+}
+
 fn check_pass(report: &Value, actors: &[&str]) {
-    assert_eq!(report["status"], "PASS", "errors: {}", report["errors"]);
+    assert_eq!(report["status"], "PASS", "{}", summary(report));
     assert_eq!(report["manifest"]["fidelity"], "real-runtime");
     for actor in actors {
         assert!(report["manifest"]["runtimes"][actor].is_object(), "{actor}");
@@ -129,7 +144,7 @@ fn no_simulator_left(report: &Value) {
 fn ios_greeter_end_to_end() {
     let pkg = package("ios", "Greeter.app");
     let (code, report) = run(pkg.path(), "world-ios.yaml", "greet");
-    assert_eq!(code, 0, "errors: {}", report["errors"]);
+    assert_eq!(code, 0, "{}", summary(&report));
     check_pass(&report, &["phone"]);
     no_simulator_left(&report);
     let (code, report) = run(pkg.path(), "world-ios.yaml", "greet_wrong_name_negative");
@@ -144,7 +159,7 @@ fn ios_greeter_end_to_end() {
 fn android_greeter_end_to_end() {
     let pkg = package("android", "greeter.apk");
     let (code, report) = run(pkg.path(), "world-android.yaml", "greet");
-    assert_eq!(code, 0, "errors: {}", report["errors"]);
+    assert_eq!(code, 0, "{}", summary(&report));
     check_pass(&report, &["phone"]);
     let serial = report["manifest"]["runtimes"]["phone"]["serial"]
         .as_str()
@@ -174,7 +189,7 @@ fn both_platforms_in_one_world() {
     )
     .unwrap();
     let (code, report) = run(pkg.path(), "world-both.yaml", "greet_both");
-    assert_eq!(code, 0, "errors: {}", report["errors"]);
+    assert_eq!(code, 0, "{}", summary(&report));
     check_pass(&report, &["android", "ios"]);
     no_simulator_left(&report);
 }

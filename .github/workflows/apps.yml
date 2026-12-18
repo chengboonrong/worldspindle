@@ -39,7 +39,15 @@ jobs:
       - name: Run the Greeter scenarios on a fresh simulator
         env:
           WORLDSPINDLE_BOOT_TIMEOUT_MS: '480000'
+          WORLDSPINDLE_RUNS_DIR: ${{ runner.temp }}/runs
         run: cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture ios_greeter_end_to_end
+      - name: Keep the run directories of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-runs
+          path: ${{ runner.temp }}/runs
+          retention-days: 7
 
   android:
     name: Android emulator app actor
@@ -74,4 +82,12 @@ jobs:
       - name: Run the Greeter scenarios on a fresh read-only boot
         env:
           WORLDSPINDLE_BOOT_TIMEOUT_MS: '480000'
+          WORLDSPINDLE_RUNS_DIR: ${{ runner.temp }}/runs
         run: timeout 1500s cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture android_greeter_end_to_end
+      - name: Keep the run directories of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-runs
+          path: ${{ runner.temp }}/runs
+          retention-days: 7
