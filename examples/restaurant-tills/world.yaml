@@ -1,0 +1,39 @@
+sws_version: "0.1.0"
+metadata:
+  id: restaurant_lab_v04
+  name: Restaurant Lab (v0.4 Two Tills)
+  version: "0.4.0"
+world:
+  seed: 42
+  clock: monotonic
+  isolation: local
+actors:
+  till_a:
+    adapter: synthetic-cashier
+    config:
+      payment_resource: link_a
+      printer_resource: printer
+  till_b:
+    adapter: synthetic-cashier
+    config:
+      payment_resource: link_b
+      printer_resource: printer
+resources:
+  payment:
+    adapter: http-payment-sandbox
+    config:
+      currency: MYR
+  link_a:
+    adapter: tcp-fault-proxy
+    config:
+      upstream: payment
+  link_b:
+    adapter: tcp-fault-proxy
+    config:
+      upstream: payment
+  printer:
+    adapter: escpos-tcp-printer
+    config: {}
+scenarios:
+  - scenarios/payment_recovery.yaml
+  - scenarios/payment_duplicate_negative.yaml

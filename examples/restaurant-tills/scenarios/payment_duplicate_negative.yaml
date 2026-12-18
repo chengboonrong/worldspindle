@@ -1,0 +1,135 @@
+sws_version: "0.1.0"
+id: payment_duplicate_negative
+variables:
+  currency: "MYR"
+  a_order: "ORD-2001"
+  a_key: "ord-2001-pay-1"
+  a_amount: 2450
+  b_order: "ORD-2002"
+  b_key: "ord-2002-pay-1"
+  b_amount: 1800
+steps:
+  - id: drop_till_a_responses
+    inject_fault:
+      id: fault_link_a
+      resource: link_a
+      effect: drop_response
+
+  # Both tills take payment at once. Till A's response is lost; till B prints
+  # only after both payments were sent.
+  - id: both_tills_take_payment
+    parallel:
+      on_failure: wait_all
+      branches:
+        - id: till_a
+          steps:
+            - id: a_first_attempt
+              action:
+                actor: till_a
+                operation: submit_payment
+                args:
+                  order_id: "$a_order"
+                  idempotency_key: "$a_key"
+                  amount_minor: "$a_amount"
+                  currency: "$currency"
+                expect_outcome: outcome_unknown
+            - id: a_payment_sent
+              barrier:
+                name: payments_sent
+                timeout_ms: 5000
+        - id: till_b
+          steps:
+            - id: b_payment
+              action:
+                actor: till_b
+                operation: submit_payment
+                args:
+                  order_id: "$b_order"
+                  idempotency_key: "$b_key"
+                  amount_minor: "$b_amount"
+                  currency: "$currency"
+            - id: b_payment_sent
+              barrier:
+                name: payments_sent
+                timeout_ms: 5000
+            - id: b_print
+              action:
+                actor: till_b
+                operation: print_receipt
+                args:
+                  order_id: "$b_order"
+                  amount_minor: "$b_amount"
+                  currency: "$currency"
+
+  - id: restore_link_a
+    restore:
+      fault: fault_link_a
+
+  - id: a_retry_new_key
+    action:
+      actor: till_a
+      operation: submit_payment
+      args:
+        order_id: "$a_order"
+        idempotency_key: "ord-2001-pay-2"
+        amount_minor: "$a_amount"
+        currency: "$currency"
+
+  - id: a_print
+    action:
+      actor: till_a
+      operation: print_receipt
+      args:
+        order_id: "$a_order"
+        amount_minor: "$a_amount"
+        currency: "$currency"
+
+  - id: wait_first_receipt_job
+    wait_for:
+      event: printer.job_received
+      timeout_ms: 2000
+
+  - id: wait_second_receipt_job
+    wait_for:
+      event: printer.job_received
+      timeout_ms: 2000
+
+  - id: assert_two_captures
+    assert:
+      source: resource:payment
+      query: captures
+      operator: count_equals
+      expected: 2
+
+  - id: assert_total
+    assert:
+      source: resource:payment
+      query: captures
+      field: amount_minor
+      operator: sum_equals
+      expected: 4250
+
+  - id: assert_one_capture_for_a
+    assert:
+      source: resource:payment
+      query: captures
+      filter:
+        order_id: "$a_order"
+      operator: count_equals
+      expected: 1
+
+  - id: assert_one_receipt_for_a
+    assert:
+      source: resource:printer
+      query: receipts
+      filter:
+        preview: "ORDER ORD-2001\nMYR 24.50\n\n"
+      operator: count_equals
+      expected: 1
+
+  - id: assert_two_receipts
+    assert:
+      source: resource:printer
+      query: receipts
+      operator: count_equals
+      expected: 2

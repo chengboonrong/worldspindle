@@ -8,6 +8,7 @@ Versioned YAML validated in **two passes**:
 `sws_version`, `metadata { id, name, version }`, `world { seed, clock, isolation }`, `actors` map, `resources` map, `applications` map (optional in v0.1), `requirements` (optional), `environment` (optional), `scenarios`, `evidence` (optional).
 - `world.clock`: `monotonic` in v0.1 (`virtual` deferred until deterministic clock-advance semantics are defined).
 - `world.seed`: integer controlling deterministic synthetic RNG/IDs (not wall-clock timestamps).
+- `actors`: 1–8 `synthetic-cashier` actors. Each names its own `payment_resource` and `printer_resource`, and actor IDs must differ from resource IDs.
 
 ## Scenario schema keys
 `sws_version`, `id`, `variables` (static typed map), `steps` (ordered list). Each step has a unique `id` and **exactly one** primitive key. No arbitrary code or shell evaluation.
@@ -25,7 +26,17 @@ Versioned YAML validated in **two passes**:
 - `inject_fault`: `{ id, resource, effect, params? }` — Activates a named fault handle and records activation in the journal.
 - `restore`: `{ fault }` — Restores the named fault handle (`inject_fault.id`), verifies restoration, and records it in the journal.
 
-Deferred primitives (v0.4+): `parallel`, `barrier`, `branch`, `repeat`, `capture`, `checkpoint`.
+## v0.4 Primitives ([ADR 0005](docs/adr/0005-parallel-scheduler.md))
+- `parallel`: `{ on_failure, branches: [{ id, steps }] }` runs 2–8 branches at once. Each branch has 1–64 steps. Branch steps count toward the 256-step limit and step IDs stay unique across the scenario. A branch cannot contain another `parallel`.
+  - `on_failure` is required. `wait_all` lets every branch finish. `fail_fast` stops at the first branch that halts and records the other branches' running steps as `CANCELLED`. A cancelled action keeps `outcome: null` and gets no closing action event, as when a run is cancelled, because the call may or may not have reached its resource.
+  - A branch halts when a step other than a failed assertion does not pass. A failed assertion marks the branch `FAIL` and the branch continues, as at the top level. The block takes the status of the first branch the scheduler sees halt, and halts seen in the same wakeup go by declaration order. If none halts, it is `FAIL` when any branch failed an assertion and `PASS` otherwise. Its record lists each branch's status.
+  - Each branch starts with the scenario's `wait_for` cursor. After the block, the cursor moves to the latest event any branch matched, so later waits never reuse a consumed event but can skip an older unmatched one.
+  - Only one branch may contain `inject_fault` or `restore` steps.
+  - An actor runs one action at a time. Actions for a busy actor queue in arrival order, and queue time counts toward `timeout_ms`.
+- `barrier`: `{ name, timeout_ms }` is valid only inside a branch. Every branch that names the barrier must arrive before any passes, and the release is journaled once as `barrier.released`. Each name must appear in at least two branches of its block, and barrier order must not wait in a cycle, which includes reaching one barrier twice. If a party halts before release, the barrier breaks (`barrier.broken`) and waiting parties end `CANCELLED`. `timeout_ms` (1–60000) bounds the wait. A party that reaches its deadline before it sees the release still times out.
+- **Journal attribution**: events from an action step name the acting actor in `actor_id`. Other events name the world's only actor, or `null` when it has several. Engine events written by a step name it as `causation_id`. Run-level events leave it null, and so does `barrier.broken`, which names the halted branch instead.
+
+Deferred primitives: `branch`, `repeat`, `capture`, `checkpoint`.
 
 ## Resource adapters
 - **v0.1 in-process**: `payment-sandbox` (`currency`), `synthetic-printer` (`encoding: escpos`).

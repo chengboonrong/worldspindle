@@ -59,7 +59,7 @@
         "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
       },
       "minProperties": 1,
-      "maxProperties": 1,
+      "maxProperties": 8,
       "additionalProperties": {
         "type": "object",
         "properties": {

@@ -1,4 +1,4 @@
-//! Local, single-actor SWS executor.
+//! Local SWS executor.
 mod adapters;
 pub mod android;
 mod journal;
