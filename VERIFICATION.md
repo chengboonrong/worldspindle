@@ -43,7 +43,8 @@ Run locally on macOS 27.3 arm64 with Rust 1.100.0.
 | --- | --- |
 | `cargo fmt --all --check` | Passed |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| `cargo test --workspace --locked` | 31 passed, 0 failed, 1 ignored (the live Android test) |
+| `cargo test --workspace --locked` | 32 passed, 0 failed, 1 ignored (the live Android test) |
+| `cargo deny --locked check` (0.22.3, online advisory database) | advisories, bans, licenses and sources ok |
 | `cargo test -p sim-core --lib --locked`, 60 runs | 0 failures |
 | `sim-cli lab --seconds 10 --drop-first-response` | Stopped on the deadline, exit 0 |
 | `sim-cli lab --seconds 60`, then SIGINT | Stopped with reason `cancelled`, exit 0 |
@@ -52,4 +53,8 @@ During the deadline run a separate client sent the 23-byte README job. `GET /rec
 
 The repeats exposed a flaky teardown check. At `a6118b8`, `lab::tests::independent_print_observation_scoped_loss_and_teardown` failed in 2 of 60 library runs. The android tests in the same binary spawn child processes. A child can briefly hold a copy of a closed listener's descriptor, so the port still accepts for a moment. The check now goes through `assert_refused`, which requires a real refusal within about one second. A test shows that a live listener still fails it.
 
-cargo-deny was not rerun because this change adds no dependencies. No Linux or Windows host was used locally. Hosted CI covers Linux.
+The lab adds httparse 1.10.1 and, through Tokio's networking, socket2 0.6.7. The cargo-deny run above covers both.
+
+An independent read-only review found that a listener I/O error ended the run before the manifest was written. `run` now writes the manifest with the failed service as its `reason` and the error text, then returns `LabError::Service` with the manifest path. The CLI still exits 2. A test makes the printer fail on an existing job file and checks the manifest. The review also noted two edge cases that were left unchanged. A request that ends its headers with bare LF waits for the five-second deadline and gets no reply. More than 32 headers gets 400 rather than 431.
+
+No Linux or Windows host was used locally. Hosted CI covers Linux.

@@ -29,6 +29,12 @@ pub enum LabError {
     Json(#[from] serde_json::Error),
     #[error("duration must be 1–600 seconds")]
     Duration,
+    #[error("lab {reason}: {source}; manifest {}", manifest.display())]
+    Service {
+        reason: &'static str,
+        source: io::Error,
+        manifest: PathBuf,
+    },
 }
 
 #[derive(Serialize)]
@@ -305,21 +311,32 @@ impl Lab {
         let upstream = mock.local_addr()?;
         let state = Mutex::new(Printer::default());
         let (mut mock_errors, mut proxy_errors) = (0, 0);
+        let mut failure = None;
         // No detached tasks. Dropping the service futures closes listeners and
         // in-flight sockets before the manifest is written.
         let reason = tokio::select! {
             biased;
             stop=shutdown=>{stop?;"cancelled"},
             _=tokio::time::sleep(Duration::from_secs(seconds.into()))=>"deadline",
-            r=http(proxy,Service::Proxy(upstream,&mut fault),&mut proxy_errors)=>{r?;"proxy_stopped"},
-            r=http(mock,Service::Mock(&state),&mut mock_errors)=>{r?;"mock_stopped"},
-            r=print_jobs(printer,&directory,&state)=>{r?;"printer_stopped"},
+            r=http(proxy,Service::Proxy(upstream,&mut fault),&mut proxy_errors)=>{failure=r.err();"proxy_failed"},
+            r=http(mock,Service::Mock(&state),&mut mock_errors)=>{failure=r.err();"mock_failed"},
+            r=print_jobs(printer,&directory,&state)=>{failure=r.err();"printer_failed"},
         };
         let printer = state.into_inner();
         let manifest = directory.join("manifest.json");
-        let report = json!({"reason":reason,"receipts":printer.jobs,"rejected_jobs":printer.rejected,
+        let mut report = json!({"reason":reason,"receipts":printer.jobs,"rejected_jobs":printer.rejected,
             "proxy":fault,"mock_io_errors":mock_errors,"proxy_io_errors":proxy_errors});
+        if let Some(e) = &failure {
+            report["error"] = json!(e.to_string());
+        }
         fs::File::create_new(&manifest)?.write_all(&serde_json::to_vec_pretty(&report)?)?;
+        if let Some(source) = failure {
+            return Err(LabError::Service {
+                reason,
+                source,
+                manifest,
+            });
+        }
         Ok(
             json!({"event":"stopped","reason":reason,"manifest":manifest,
             "receipts":printer.jobs.len(),"rejected_jobs":printer.rejected,"proxy":fault}),
@@ -499,5 +516,30 @@ mod tests {
         assert_eq!(result["receipts"], 0);
         assert_eq!(result["proxy"]["dropped"], 0);
         assert_eq!(result["proxy"]["forwarded"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_listener_still_writes_the_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let lab = Lab::bind(root.path(), false).await.unwrap();
+        let printer = lab.printer.local_addr().unwrap();
+        let dir = lab.directory.clone();
+        fs::write(dir.join("job-001.bin"), b"occupied").unwrap();
+        let client = async {
+            let mut job = TcpStream::connect(printer).await.unwrap();
+            job.write_all(b"Table 7\n").await.unwrap();
+        };
+        let (done, ()) = tokio::join!(lab.run(5, std::future::pending()), client);
+        let Err(LabError::Service {
+            reason, manifest, ..
+        }) = done
+        else {
+            panic!("expected a service failure, got {done:?}");
+        };
+        assert_eq!(reason, "printer_failed");
+        let manifest: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        assert_eq!(manifest["reason"], "printer_failed");
+        assert!(manifest["error"].as_str().unwrap().contains("exists"));
+        assert_eq!(fs::read(dir.join("job-001.bin")).unwrap(), b"occupied");
     }
 }
