@@ -8,7 +8,7 @@ Versioned YAML validated in **two passes**:
 `sws_version`, `metadata { id, name, version }`, `world { seed, clock, isolation }`, `actors` map, `resources` map, `applications` map (optional in v0.1), `requirements` (optional), `environment` (optional), `scenarios`, `evidence` (optional).
 - `world.clock`: `monotonic` in v0.1 (`virtual` deferred until deterministic clock-advance semantics are defined).
 - `world.seed`: integer controlling deterministic synthetic RNG/IDs (not wall-clock timestamps).
-- `actors`: 1–8 `synthetic-cashier` actors. Each names its own `payment_resource` and `printer_resource`, and actor IDs must differ from resource IDs.
+- `actors`: 1–8 actors, and actor IDs must differ from resource IDs. A `synthetic-cashier` names its own `payment_resource` and `printer_resource`. An `android-app` names an `avd`, a package-relative `apk` and its `package`. An `ios-app` names a CoreSimulator `device_type`, an optional `runtime`, a package-relative simulator `app` bundle and its `bundle_id`. Both app actors accept `boot_timeout_ms` (10000–600000, default 180000). See [ADR 0006](docs/adr/0006-app-actors.md).
 
 ## Scenario schema keys
 `sws_version`, `id`, `variables` (static typed map), `steps` (ordered list). Each step has a unique `id` and **exactly one** primitive key. No arbitrary code or shell evaluation.
@@ -35,6 +35,13 @@ Versioned YAML validated in **two passes**:
   - An actor runs one action at a time. Actions for a busy actor queue in arrival order, and queue time counts toward `timeout_ms`.
 - `barrier`: `{ name, timeout_ms }` is valid only inside a branch. Every branch that names the barrier must arrive before any passes, and the release is journaled once as `barrier.released`. Each name must appear in at least two branches of its block, and barrier order must not wait in a cycle, which includes reaching one barrier twice. If a party halts before release, the barrier breaks (`barrier.broken`) and waiting parties end `CANCELLED`. `timeout_ms` (1–60000) bounds the wait. A party that reaches its deadline before it sees the release still times out.
 - **Journal attribution**: events from an action step name the acting actor in `actor_id`. Other events name the world's only actor, or `null` when it has several. Engine events written by a step name it as `causation_id`. Run-level events leave it null, and so does `barrier.broken`, which names the halted branch instead.
+
+## App actor operations ([ADR 0006](docs/adr/0006-app-actors.md))
+- `action` on an app actor takes one of `launch_app`, `tap`, `type_text` and `wait_for_element`, and no `args`. Payment operations stay with cashiers.
+  - `selector` is required except for `launch_app`, and has exactly one of `id` (an Android resource ID name or an iOS accessibility identifier) or `text` (visible text). It waits for exactly one matching element within `timeout_ms`. Several matches end the step with outcome `error`.
+  - `type_text` requires `text`, taps its element, then types. Typed and matched text uses letters, digits, space and `_.,@-`, up to 128 characters.
+  - `launch_app` stops a running instance first and ends when the app is in front.
+- `assert` with `source: ui:<actor>` and `query: elements` reads the device's accessibility tree when the step runs, within 30 seconds rather than the usual 2. Rows have `id`, `text`, `enabled` and `frame`.
 
 Deferred primitives: `branch`, `repeat`, `capture`, `checkpoint`.
 

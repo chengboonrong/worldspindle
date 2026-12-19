@@ -1,0 +1,112 @@
+//! An in-memory Greeter for runner tests. An `android-app` actor whose AVD name
+//! starts with `fake` boots one. `fake-noboot` fails to boot, `fake-twin` shows
+//! two `greet` buttons, `fake-stuck` never finishes shutting down, and
+//! `fake-leak` is cancelled during boot and then fails to clean up.
+use super::{DeviceError as Error, Element, Frame, Result};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+
+/// A 1x1 PNG.
+pub(crate) const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
+
+#[derive(Default)]
+pub(crate) struct Fake {
+    kind: String,
+    state: RefCell<State>,
+}
+#[derive(Default)]
+struct State {
+    launched: bool,
+    focused: bool,
+    name: String,
+    greeting: String,
+    log: Vec<String>,
+}
+
+fn element(id: &str, text: &str, y: f64) -> Element {
+    Element {
+        id: Some(id.into()),
+        text: (!text.is_empty()).then(|| text.into()),
+        enabled: true,
+        frame: Frame {
+            x: 0.0,
+            y,
+            width: 100.0,
+            height: 10.0,
+        },
+    }
+}
+
+impl Fake {
+    pub fn boot(spec: &sim_spec::AndroidApp) -> Result<(super::Device, Value)> {
+        if spec.avd == "fake-noboot" {
+            return Err(Error::BootTimeout);
+        }
+        if spec.avd == "fake-leak" {
+            return Err(Error::Cancelled.after_cleanup(Err(Error::Tool("delete", "busy".into()))));
+        }
+        let fake = Self {
+            kind: spec.avd.clone(),
+            ..Default::default()
+        };
+        Ok((super::Device::Fake(fake), json!({"platform":"fake"})))
+    }
+    fn log(&self, entry: String) {
+        self.state.borrow_mut().log.push(entry);
+    }
+    pub fn launch(&self) -> Result<()> {
+        let mut s = self.state.borrow_mut();
+        *s = State {
+            launched: true,
+            log: std::mem::take(&mut s.log),
+            ..Default::default()
+        };
+        s.log.push("launch".into());
+        Ok(())
+    }
+    pub fn elements(&self) -> Result<Vec<Element>> {
+        let s = self.state.borrow();
+        if !s.launched {
+            return Ok(vec![]);
+        }
+        let mut out = vec![
+            element("name", &s.name, 0.0),
+            element("greet", "Greet", 20.0),
+            element("greeting", &s.greeting, 40.0),
+        ];
+        if self.kind == "fake-twin" {
+            out.push(element("greet", "Greet", 60.0));
+        }
+        Ok(out)
+    }
+    pub fn tap(&self, x: i64, y: i64) -> Result<()> {
+        self.log(format!("tap {x} {y}"));
+        let mut s = self.state.borrow_mut();
+        match y {
+            5 => s.focused = true,
+            25 => s.greeting = format!("Hello, {}", s.name),
+            _ => s.focused = false,
+        }
+        Ok(())
+    }
+    pub fn type_text(&self, text: &str) -> Result<()> {
+        self.log(format!("type {text}"));
+        let mut s = self.state.borrow_mut();
+        if s.focused {
+            s.name.push_str(text);
+        }
+        Ok(())
+    }
+    pub fn shutdown(&self) -> Result<Value> {
+        if self.kind == "fake-stuck" {
+            return Err(Error::Tool("stop fake", "still running".into()));
+        }
+        Ok(json!({"log": self.state.borrow().log}))
+    }
+}

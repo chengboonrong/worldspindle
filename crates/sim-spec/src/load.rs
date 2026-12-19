@@ -1,6 +1,11 @@
 use super::*;
 use serde::de::DeserializeOwned;
-use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -87,11 +92,44 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
             ));
         }
     }
-    for (actor, cashier) in &world.actors {
-        let links = &cashier.config;
+    for (actor, kind) in &world.actors {
         if world.resources.contains_key(&ResourceId(actor.0.clone())) {
             return Err(invalid("actors", "actor/resource ID collision"));
         }
+        let p = format!("actors.{actor}.config");
+        let links = match kind {
+            Actor::SyntheticCashier(links) => links,
+            Actor::AndroidApp(a) => {
+                let plain = |s: &str| token(s) && !s.starts_with('-');
+                if !(plain(&a.avd) && plain(&a.package) && boot(a.boot_timeout_ms)) {
+                    return Err(invalid(&p, "invalid avd, package or boot_timeout_ms"));
+                }
+                hashes.insert(
+                    a.apk.clone(),
+                    app_hash(&package_file(root, &a.apk, ".apk")?)?,
+                );
+                continue;
+            }
+            Actor::IosApp(a) => {
+                if !(token(&a.device_type)
+                    && a.runtime.as_deref().is_none_or(token)
+                    && token(&a.bundle_id)
+                    && !a.bundle_id.starts_with('-')
+                    && !a.device_type.starts_with('-')
+                    && boot(a.boot_timeout_ms))
+                {
+                    return Err(invalid(
+                        &p,
+                        "invalid device_type, runtime, bundle_id or boot_timeout_ms",
+                    ));
+                }
+                hashes.insert(
+                    a.app.clone(),
+                    app_hash(&package_file(root, &a.app, ".app")?)?,
+                );
+                continue;
+            }
+        };
         let payment = match world.resources.get(&links.payment_resource) {
             Some(Resource::TcpFaultProxy { upstream }) => world.resources.get(upstream),
             other => other,
@@ -120,29 +158,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
     }
     let mut scenarios = BTreeMap::new();
     for name in &world.scenarios {
-        if name.split('/').any(|p| {
-            p.is_empty()
-                || p.starts_with('.')
-                || !p
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        }) || !name.ends_with(".yaml")
-        {
-            return Err(invalid("scenarios", format!("unsafe path {name}")));
-        }
-        let mut file = root.to_owned();
-        for component in name.split('/') {
-            file.push(component);
-            if file.is_symlink() {
-                return Err(invalid(name, "symlinks are disabled"));
-            }
-        }
-        let file = file
-            .canonicalize()
-            .map_err(|e| SpecError::Io(name.clone(), e))?;
-        if !file.starts_with(root) {
-            return Err(invalid(name, "outside package"));
-        }
+        let file = package_file(root, name, ".yaml")?;
         let raw = read(&file, &scenario_schema, &mut hashes, name)?;
         let case = parse_scenario(name, raw, &world)?;
         if scenarios.insert(case.id.clone(), case).is_some() {
@@ -153,7 +169,72 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
         world,
         scenarios,
         hashes,
+        root: root.to_owned(),
     })
+}
+fn boot(ms: u64) -> bool {
+    (10_000..=600_000).contains(&ms)
+}
+/// A relative path inside the package, with no hidden or symlinked component.
+fn package_file(root: &Path, name: &str, ext: &str) -> Result<PathBuf> {
+    if name.split('/').any(|p| {
+        p.is_empty()
+            || p.starts_with('.')
+            || !p
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    }) || !name.ends_with(ext)
+    {
+        return Err(invalid(name, format!("unsafe path {name}")));
+    }
+    let mut file = root.to_owned();
+    for component in name.split('/') {
+        file.push(component);
+        if file.is_symlink() {
+            return Err(invalid(name, "symlinks are disabled"));
+        }
+    }
+    let file = file
+        .canonicalize()
+        .map_err(|e| SpecError::Io(name.into(), e))?;
+    if !file.starts_with(root) {
+        return Err(invalid(name, "outside package"));
+    }
+    Ok(file)
+}
+/// SHA-256 of an APK, or of a bundle's sorted `path NUL digest` lines.
+/// Bundles may hold only directories and regular files.
+fn app_hash(path: &Path) -> Result<String> {
+    let io = |e| SpecError::Io(path.display().to_string(), e);
+    if path.is_file() {
+        return Ok(crate::sha256(&std::fs::read(path).map_err(io)?));
+    }
+    if !path.is_dir() {
+        return Err(invalid(&path.display().to_string(), "app not found"));
+    }
+    let mut lines = Vec::new();
+    let mut dirs = vec![path.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let kind = entry.file_type().map_err(io)?;
+            let file = entry.path();
+            if kind.is_dir() {
+                dirs.push(file);
+            } else if kind.is_file() {
+                let rel = file.strip_prefix(path).expect("inside bundle");
+                let digest = crate::sha256(&std::fs::read(&file).map_err(io)?);
+                lines.push(format!("{}\0{digest}\n", rel.display()));
+            } else {
+                return Err(invalid(
+                    &file.display().to_string(),
+                    "bundles may not hold links",
+                ));
+            }
+        }
+    }
+    lines.sort();
+    Ok(crate::sha256(lines.concat().as_bytes()))
 }
 
 // Variable declarations are scalar. Follow whole-value aliases even in unused declarations.
@@ -343,7 +424,8 @@ impl Parser<'_> {
                 "restore.fault is not active",
             )?,
             Primitive::Action(a) => {
-                check(w.actors.contains_key(&a.actor), "action.actor is unknown")?;
+                let actor = w.actors.get(&a.actor);
+                check(actor.is_some(), "action.actor is unknown")?;
                 check(
                     (1..=60000).contains(&a.timeout_ms),
                     "action.timeout_ms must be 1..60000",
@@ -352,7 +434,38 @@ impl Parser<'_> {
                     !matches!(&a.expect_outcome,Expected::Many(list) if list.is_empty()),
                     "empty expect_outcome",
                 )?;
-                let args = &a.args;
+                check(
+                    actor.is_some_and(Actor::is_device) == a.operation.is_ui(),
+                    "UI operations need an app actor and payment operations a cashier",
+                )?;
+                if a.operation.is_ui() {
+                    let selector = a.selector.as_ref().is_some_and(|s| {
+                        match (s.id.as_deref(), s.text.as_deref()) {
+                            (Some(id), None) => token(id),
+                            (None, Some(text)) => ui_text(text),
+                            _ => false,
+                        }
+                    });
+                    let wanted = (
+                        a.operation != Operation::LaunchApp,
+                        a.operation == Operation::TypeText,
+                    );
+                    check(
+                        a.args.is_none()
+                            && wanted == (a.selector.is_some(), a.text.is_some())
+                            && (a.selector.is_none() || selector)
+                            && a.text.as_deref().is_none_or(ui_text),
+                        "invalid selector or text for this UI operation",
+                    )?;
+                    return Ok(());
+                }
+                check(
+                    a.selector.is_none() && a.text.is_none(),
+                    "selector and text are for UI operations",
+                )?;
+                let Some(args) = &a.args else {
+                    return Err(invalid(p, "action.args is required"));
+                };
                 check(token(&args.order_id), "invalid args.order_id")?;
                 check(
                     (1..=i64::MAX / 256).contains(&args.amount_minor),
@@ -369,7 +482,7 @@ impl Parser<'_> {
                         Operation::SubmitPayment => {
                             args.idempotency_key.as_deref().is_some_and(token)
                         }
-                        Operation::PrintReceipt => args.idempotency_key.is_none(),
+                        _ => args.idempotency_key.is_none(),
                     },
                     "invalid args.idempotency_key",
                 )?;
@@ -383,7 +496,14 @@ impl Parser<'_> {
                 )?;
             }
             Primitive::Assert(a) => {
+                let ui = a.source.strip_prefix("ui:").map(|key| {
+                    w.actors
+                        .get(&ActorId(key.into()))
+                        .is_some_and(Actor::is_device)
+                        && a.query.as_deref() == Some("elements")
+                });
                 let source = match a.source.strip_prefix("resource:") {
+                    _ if ui.is_some() => ui == Some(true),
                     Some(key) => {
                         match (w.resources.get(&ResourceId(key.into())), a.query.as_deref()) {
                             (Some(r), Some("captures")) => r.is_payment(),
@@ -421,6 +541,15 @@ pub fn token(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+}
+/// Text a scenario may type or match. The alphabet stays safe in the device
+/// shell that `adb shell input text` runs through.
+pub fn ui_text(s: &str) -> bool {
+    // A leading dash would read as an option to `input` or `idb`.
+    (1..=128).contains(&s.len())
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b" _.,@-".contains(&c))
 }
 fn scalar(v: &Value) -> bool {
     v.is_i64() || v.is_boolean() || v.as_str().is_some_and(|s| s.len() <= 128)

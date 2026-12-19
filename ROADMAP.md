@@ -12,6 +12,8 @@
 
 Advance only after milestone acceptance passes; no schedule committed.
 
+**First MVP (owner, 18 December 2026):** launch and connect Android emulators and iOS simulators on a macOS Apple Silicon host, and run end-to-end scenarios against the user's own app builds. This comes before the rest of v0.4 and pulls the v0.5 simulator work forward. The first slice is in [ADR 0006](docs/adr/0006-app-actors.md).
+
 ## Research (unscheduled)
 
 - **AWS Emulator as a cloud backend** ([aws/aws-emulator](https://github.com/aws/aws-emulator)): decide whether worlds may include emulated AWS services, such as an order queue or receipt storage behind the cashier, under the same evidence, fault and offline rules as other resources. The likely home is the v0.8 subprocess adapter SDK.

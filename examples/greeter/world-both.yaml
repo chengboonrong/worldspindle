@@ -1,0 +1,28 @@
+sws_version: "0.1.0"
+metadata:
+  id: greeter_both
+  name: Greeter on Android and iOS at once
+  version: "0.1.0"
+world:
+  seed: 7
+  clock: monotonic
+  isolation: local
+actors:
+  android:
+    adapter: android-app
+    config:
+      # An existing AVD. It boots read-only, so it never changes on disk.
+      avd: worldspindle_phone
+      apk: apps/greeter.apk
+      package: dev.worldspindle.greeter
+  ios:
+    adapter: ios-app
+    config:
+      # A simulator is created for each run and deleted afterwards. Without
+      # `runtime`, simctl picks the newest runtime that supports the device.
+      device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro
+      app: apps/Greeter.app
+      bundle_id: dev.worldspindle.greeter
+resources: {}
+scenarios:
+  - scenarios/greet_both.yaml

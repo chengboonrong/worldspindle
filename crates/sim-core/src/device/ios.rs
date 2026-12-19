@@ -1,0 +1,274 @@
+//! A simulator created for one run with `xcrun simctl`, driven through idb's
+//! accessibility API, then deleted. idb starts one companion per simulator and
+//! leaves it running, so shutdown stops the companion for this UDID.
+use super::{DeviceError as Error, Element, Frame, Result};
+use crate::process::output;
+use serde_json::{Value, json};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{process::Command, sync::watch};
+
+const SMALL: u64 = 64 * 1024;
+const MIB: u64 = 1024 * 1024;
+/// A US keyboard and English locale, so typed text does not depend on the
+/// host's input sources.
+const PREFS: &[&[&str]] = &[
+    &["AppleLanguages", "-array", "en"],
+    &["AppleLocale", "-string", "en_US"],
+    &["AppleKeyboards", "-array", "en_US@sw=QWERTY;hw=Automatic"],
+    &["AppleKeyboardsExpanded", "-int", "1"],
+];
+
+pub(crate) struct App {
+    idb: PathBuf,
+    udid: String,
+    bundle_id: String,
+    cancel: watch::Receiver<bool>,
+}
+
+fn on_path(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&path)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(name))
+        .find(|p| p.is_file())
+}
+
+impl App {
+    pub async fn boot(
+        spec: &sim_spec::IosApp,
+        app: &Path,
+        name: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(Self, Value)> {
+        if !cfg!(target_os = "macos") {
+            return Err(Error::Missing("Xcode (iOS simulators need a macOS host)"));
+        }
+        let idb = on_path("idb").ok_or(Error::Missing("idb"))?;
+        on_path("idb_companion").ok_or(Error::Missing("idb_companion"))?;
+        let mut args = vec!["create", name, &spec.device_type];
+        args.extend(spec.runtime.as_deref());
+        // Not cancellable: a create killed midway may still finish in
+        // CoreSimulatorService, leaving a device with no recorded UDID.
+        let out = simctl(&args, Duration::from_secs(60), None)
+            .await
+            .map_err(Error::tool("simctl create"))?;
+        let udid = String::from_utf8_lossy(&out).trim().to_owned();
+        if !udid_ok(&udid) {
+            return Err(Error::Invalid("simctl create"));
+        }
+        let app_handle = Self {
+            idb,
+            udid,
+            bundle_id: spec.bundle_id.clone(),
+            cancel,
+        };
+        match app_handle.prepare(spec, app).await {
+            Ok(info) => Ok((app_handle, info)),
+            Err(e) => Err(e.after_cleanup(app_handle.shutdown().await)),
+        }
+    }
+
+    async fn prepare(&self, spec: &sim_spec::IosApp, app: &Path) -> Result<Value> {
+        let boot = Duration::from_millis(spec.boot_timeout_ms);
+        let cancel = Some(self.cancel.clone());
+        // `-b` boots the device and waits, so one deadline covers both.
+        simctl(&["bootstatus", &self.udid, "-b"], boot, cancel.clone())
+            .await
+            .map_err(Error::tool("simctl bootstatus"))?;
+        // Preferences written before the first boot are overwritten by it, and
+        // the first process spawned in a fresh device can be slow on CI hosts.
+        for pref in PREFS {
+            let mut args = vec!["spawn", &self.udid, "defaults", "write", "NSGlobalDomain"];
+            args.extend_from_slice(pref);
+            simctl(&args, boot, cancel.clone())
+                .await
+                .map_err(Error::tool("simctl spawn defaults"))?;
+        }
+        let path = app.to_str().ok_or(Error::Invalid("app path"))?;
+        simctl(
+            &["install", &self.udid, path],
+            Duration::from_secs(120),
+            cancel.clone(),
+        )
+        .await
+        .map_err(Error::tool("simctl install"))?;
+        let list = simctl(&["list", "-j", "devices"], Duration::from_secs(30), cancel)
+            .await
+            .map_err(Error::tool("simctl list"))?;
+        let runtime = runtime_of(&list, &self.udid).ok_or(Error::Invalid("simctl list"))?;
+        Ok(json!({
+            "platform": "ios", "udid": self.udid, "device_type": spec.device_type,
+            "runtime": runtime, "bundle_id": self.bundle_id,
+        }))
+    }
+
+    async fn idb(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
+        let mut cmd = Command::new(&self.idb);
+        cmd.args(["ui"]).args(args).args(["--udid", &self.udid]);
+        output(
+            cmd,
+            limit,
+            Duration::from_secs(30),
+            Some(self.cancel.clone()),
+        )
+        .await
+        .map_err(Error::tool("idb"))
+    }
+
+    pub async fn launch(&self) -> Result<()> {
+        let args = [
+            "launch",
+            "--terminate-running-process",
+            &self.udid,
+            &self.bundle_id,
+        ];
+        simctl(&args, Duration::from_secs(30), Some(self.cancel.clone()))
+            .await
+            .map_err(Error::tool("simctl launch"))?;
+        // simctl returns before the app is frontmost, and until then idb cannot
+        // read the tree. Launch ends once it can, as `am start -W` does.
+        let mut tries = 40;
+        loop {
+            match self.elements().await {
+                Ok(_) => return Ok(()),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(e) if tries == 0 => return Err(e),
+                Err(_) => tries -= 1,
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    pub async fn elements(&self) -> Result<Vec<Element>> {
+        parse(&self.idb(&["describe-all", "--json"], 4 * MIB).await?)
+    }
+
+    pub async fn tap(&self, x: i64, y: i64) -> Result<()> {
+        self.idb(&["tap", &x.to_string(), &y.to_string()], SMALL)
+            .await
+            .map(drop)
+    }
+
+    pub async fn type_text(&self, text: &str) -> Result<()> {
+        self.idb(&["text", text], SMALL).await.map(drop)
+    }
+
+    pub async fn screenshot(&self, scratch: &Path) -> Result<Vec<u8>> {
+        let file = scratch.join(format!("screen-{}.png", self.udid));
+        let path = file.to_str().ok_or(Error::Invalid("scratch path"))?;
+        let args = ["io", &self.udid, "screenshot", "--type=png", path];
+        // Slow on hosted macOS runners, where rendering is in software.
+        simctl(&args, Duration::from_secs(120), Some(self.cancel.clone()))
+            .await
+            .map_err(Error::tool("simctl screenshot"))?;
+        let bytes = std::fs::read(&file).map_err(|e| Error::Tool("read screenshot", e.to_string()));
+        let _ = std::fs::remove_file(&file);
+        let bytes = bytes?;
+        crate::android::validate_png(&bytes).map_err(|_| Error::Invalid("screenshot PNG"))?;
+        Ok(bytes)
+    }
+
+    /// Shuts down and deletes the simulator, stops its idb companion, and
+    /// checks that neither remains.
+    pub async fn shutdown(&self) -> Result<Value> {
+        let wait = Duration::from_secs(60);
+        // Fails harmlessly when the device never booted or already stopped.
+        let _ = simctl(&["shutdown", &self.udid], wait, None).await;
+        let deleted = simctl(&["delete", &self.udid], wait, None).await;
+        let mut pkill = Command::new("/usr/bin/pkill");
+        pkill.args([
+            "-TERM",
+            "-f",
+            &format!("idb_companion --udid {}", self.udid),
+        ]);
+        // pkill exits 1 when nothing matched.
+        let _ = output(pkill, SMALL, Duration::from_secs(10), None).await;
+        let list = simctl(&["list", "-j", "devices"], wait, None)
+            .await
+            .map_err(Error::tool("simctl list"))?;
+        if runtime_of(&list, &self.udid).is_some() {
+            let why = deleted.err().map(|e| e.to_string()).unwrap_or_default();
+            return Err(Error::Tool(
+                "simctl delete",
+                format!("simulator remains {why}"),
+            ));
+        }
+        let mut pgrep = Command::new("/usr/bin/pgrep");
+        pgrep.args(["-f", &format!("idb_companion --udid {}", self.udid)]);
+        if output(pgrep, SMALL, Duration::from_secs(10), None)
+            .await
+            .is_ok()
+        {
+            return Err(Error::Tool(
+                "stop idb companion",
+                "companion still running".into(),
+            ));
+        }
+        Ok(json!({"udid": self.udid, "deleted": true, "companion_stopped": true}))
+    }
+}
+
+async fn simctl(
+    args: &[&str],
+    deadline: Duration,
+    cancel: Option<watch::Receiver<bool>>,
+) -> std::result::Result<Vec<u8>, crate::process::ProcError> {
+    let mut cmd = Command::new("/usr/bin/xcrun");
+    cmd.arg("simctl").args(args);
+    output(cmd, 4 * MIB, deadline, cancel).await
+}
+
+pub(super) fn udid_ok(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, c)| {
+            matches!(i, 8 | 13 | 18 | 23) == (c == b'-') && (c == b'-' || c.is_ascii_hexdigit())
+        })
+}
+
+/// The runtime identifier `simctl list -j devices` files the device under.
+pub(super) fn runtime_of(list: &[u8], udid: &str) -> Option<String> {
+    let v: Value = serde_json::from_slice(list).ok()?;
+    v["devices"]
+        .as_object()?
+        .iter()
+        .find_map(|(runtime, devices)| {
+            devices
+                .as_array()?
+                .iter()
+                .any(|d| d["udid"] == udid)
+                .then(|| runtime.clone())
+        })
+}
+
+/// idb's `describe-all --json`: elements with an accessibility identifier or
+/// visible text. Frames are in points, as `idb ui tap` expects.
+pub(super) fn parse(json: &[u8]) -> Result<Vec<Element>> {
+    let rows: Vec<Value> = serde_json::from_slice(json).map_err(|_| Error::Invalid("idb"))?;
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let mut out = Vec::new();
+    for row in &rows {
+        let id = text(&row["AXUniqueId"]);
+        let label = text(&row["AXValue"]).or_else(|| text(&row["AXLabel"]));
+        if id.is_none() && label.is_none() {
+            continue;
+        }
+        let f = &row["frame"];
+        let n = |k: &str| f[k].as_f64().ok_or(Error::Invalid("idb frame"));
+        out.push(Element {
+            id,
+            text: label,
+            enabled: row["enabled"].as_bool().unwrap_or(false),
+            frame: Frame {
+                x: n("x")?,
+                y: n("y")?,
+                width: n("width")?,
+                height: n("height")?,
+            },
+        });
+    }
+    Ok(out)
+}

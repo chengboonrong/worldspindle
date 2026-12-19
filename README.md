@@ -1,5 +1,14 @@
 # Worldspindle · v0.4 multi-actor preview
 
+## App actors on emulators and simulators
+
+A scenario can boot an Android emulator or an iOS simulator, install your APK or `.app`, tap and type through its UI, and assert on the device's own accessibility tree. The [device guide](docs/DEVICES.md) covers host setup and the [Greeter example](examples/greeter), whose one scenario file runs on both platforms. See [ADR 0006](docs/adr/0006-app-actors.md).
+
+```sh
+examples/greeter/app-src/ios/build.sh examples/greeter/apps/Greeter.app
+cargo run --locked -p sim-cli -- run examples/greeter/world-ios.yaml --scenario greet
+```
+
 The [Android diagnostics guide](docs/ANDROID.md) covers emulator discovery, screen and UI capture, PID-specific logcat and interactive scrcpy mirroring. Run `cargo run --locked -p sim-cli -- android devices` to check your local tools.
 
 ## v0.4 preview · Parallel actors
@@ -102,7 +111,7 @@ sqlite3 events.sqlite "SELECT sequence, json_extract(event,'$.type'), json_extra
 ## Supported SWS subset
 
 - [World schema](schemas/world.schema.json) and [scenario envelope](schemas/scenario.schema.json) target Draft 2020-12. All listed files validate before provisioning. Static whole-value references preserve integer, string and boolean types. Scalar aliases are checked for cycles. Step contents are decoded into strict Rust types after substitution.
-- Each of up to eight actors references one payment sandbox, or a proxy to one, and one printer. Resources are leaves, so the allowed graph is acyclic. Optional requirements are a list drawn from `submit_payment`, `print_receipt`, `capture_then_drop_response`, `captures` and `receipts`. Optional application, evidence and environment maps must be empty.
+- Up to eight actors. Each synthetic cashier references one payment sandbox, or a proxy to one, and one printer. App actors are described in the [device guide](docs/DEVICES.md). Resources are leaves, so the allowed graph is acyclic. Optional requirements are a list drawn from `submit_payment`, `print_receipt`, `capture_then_drop_response`, `captures` and `receipts`. Optional application, evidence and environment maps must be empty.
 - The [recovery fixture](examples/restaurant/scenarios/payment_recovery.yaml) demonstrates every primitive. The payment key must be present for submit and absent for print. Use positive integer minor units. The printer formats two decimal places, emits ESC @, ASCII order and amount lines with LF, and GS V 0. The synthetic printer has no TCP endpoint, and there is no complete ESC/POS parser.
 - Actions default to expecting `ok`. A single outcome or a list can explicitly allow a dropped response or a sandbox error. Unexpected errors halt the run. A key with different payment data yields an error and leaves the original transaction intact. There is no implicit retry.
 - A wait searches SQLite strictly after the last matched sequence. A miss waits for the next journal event, cancellation or timeout. Journal assertions read all preceding rows. Filters match all specified fields with exact types. Dotted paths and unqualified payload fields are supported.
@@ -118,4 +127,4 @@ cargo test --workspace
 cargo deny --locked check
 ```
 
-The last command requires cargo-deny. The [Android workflow](.github/workflows/android.yml) runs the Rust suite and live Pixel 5 and Pixel Tablet tests on Android 15. It verifies both the screenshot fallback and interactive scrcpy display and input. The separate [CI template](docs/ci/ci.yml) remains inactive. See [security boundaries](SECURITY.md) and [contribution notes](CONTRIBUTING.md). The original design documents describe future versions as well. Android diagnostics use an existing emulator. App provisioning, mobile SWS actors and an embedded desktop UI are still pending.
+The last command requires cargo-deny. The [Android workflow](.github/workflows/android.yml) runs the Rust suite and live Pixel 5 and Pixel Tablet tests on Android 15. It verifies both the screenshot fallback and interactive scrcpy display and input. The separate [CI template](docs/ci/ci.yml) remains inactive. See [security boundaries](SECURITY.md) and [contribution notes](CONTRIBUTING.md). The original design documents describe future versions as well. App actor tests run locally rather than in CI; see the [device guide](docs/DEVICES.md#live-tests). An embedded desktop UI is still pending.

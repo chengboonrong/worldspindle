@@ -116,7 +116,7 @@ async fn key_conflict_never_creates_another_capture() {
         let Primitive::Action(retry) = &mut steps(&mut p)[3].primitive else {
             panic!()
         };
-        retry.args.amount_minor += 1;
+        retry.args.as_mut().unwrap().amount_minor += 1;
         if expected {
             retry.expect_outcome = Expected::One(Outcome::Error)
         }
@@ -725,4 +725,216 @@ async fn cancellation_stops_every_branch() {
     assert!(rep.duration_ms < 2000);
     assert_eq!(step(&rep, "a_waits")["status"], "CANCELLED");
     assert_eq!(step(&rep, "b_waits")["status"], "CANCELLED");
+}
+
+/// A world with one fake app actor `phone` and the given scenario steps.
+fn app_world(avd: &str, steps: &str) -> (TempDir, Package) {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = format!(
+        r#"sws_version: "0.1.0"
+metadata: {{id: fake_app, name: Fake app, version: "0.1.0"}}
+world: {{seed: 1, clock: monotonic, isolation: local}}
+actors:
+  phone:
+    adapter: android-app
+    config: {{avd: {avd}, apk: app.apk, package: dev.fake}}
+resources: {{}}
+scenarios: [case.yaml]
+"#
+    );
+    fs::write(tmp.path().join("world.yaml"), world).unwrap();
+    fs::write(tmp.path().join("app.apk"), b"not an apk").unwrap();
+    let case = format!("sws_version: \"0.1.0\"\nid: {CASE}\nsteps:\n{steps}");
+    fs::write(tmp.path().join("case.yaml"), case).unwrap();
+    let p = load(tmp.path().join("world.yaml")).unwrap();
+    (tmp, p)
+}
+const GREET: &str = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: type_name, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada}}
+  - {id: press, action: {actor: phone, operation: tap, selector: {id: greet}}}
+  - {id: wait, action: {actor: phone, operation: wait_for_element, selector: {text: "Hello, Ada"}}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: greeting}, field: text, operator: equals, expected: "Hello, Ada"}}
+"#;
+fn events(rep: &Report) -> Vec<Value> {
+    fs::read_to_string(rep.directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn app_actor_drives_the_ui_and_asserts_from_its_tree() {
+    let (_dir, p) = app_world("fake", GREET);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(rep.assertions[0]["actual"], "Hello, Ada");
+    assert_eq!(rep.assertions[0]["provenance"], "ui:phone");
+    // Type taps the field first, and each tap hits the element's center.
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 5", "type Ada", "tap 50 25"])
+    );
+    assert_eq!(rep.cleanup[0]["ok"], true);
+    assert_eq!(rep.manifest["fidelity"], "real-runtime");
+    assert_eq!(rep.manifest["runtimes"]["phone"]["platform"], "fake");
+    assert_eq!(
+        rep.observations["phone"]["elements"][2]["text"],
+        "Hello, Ada"
+    );
+    for name in ["phone-screen.png", "phone-ui.json"] {
+        let bytes = fs::read(rep.directory.join(name)).unwrap();
+        assert_eq!(rep.artifacts[name], sha256(&bytes));
+    }
+    let lock: Value =
+        serde_json::from_slice(&fs::read(rep.directory.join("run.lock.json")).unwrap()).unwrap();
+    assert_eq!(lock["manifest"]["runtimes"]["phone"]["platform"], "fake");
+    let ev = events(&rep);
+    let accepted: Vec<_> = ev
+        .iter()
+        .filter(|e| e["type"] == "action.accepted")
+        .collect();
+    assert_eq!(accepted.len(), 4);
+    assert!(accepted.iter().all(|e| e["actor_id"] == "phone"));
+    assert_eq!(accepted[1]["payload"]["selector"], json!({"id":"name"}));
+    let kinds: Vec<_> = ev.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds[..2], ["run.started", "provision.completed"]);
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        ["cleanup.completed", "run.finished"]
+    );
+}
+
+#[tokio::test]
+async fn missing_elements_time_out_unless_expected() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: absent, action: {actor: phone, operation: wait_for_element, selector: {text: Nope}, timeout_ms: 300}}
+"#;
+    let (_dir, p) = app_world("fake", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Timeout);
+    assert_eq!(rep.steps[1]["outcome"], "timeout");
+    assert_eq!(rep.cleanup[0]["ok"], true, "devices stop after a halt");
+
+    let expected = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: absent, action: {actor: phone, operation: wait_for_element, selector: {text: Nope}, timeout_ms: 300, expect_outcome: timeout}}
+  - {id: count, assert: {source: "ui:phone", query: elements, filter: {id: greet}, operator: count_equals, expected: 1}}
+"#;
+    let (_dir, p) = app_world("fake", expected);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+}
+
+#[tokio::test]
+async fn ambiguous_selectors_are_errors_not_guesses() {
+    let (_dir, p) = app_world("fake-twin", GREET);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(rep.steps[2]["id"], "press");
+    assert_eq!(rep.steps[2]["outcome"], "error");
+    assert!(
+        rep.errors.iter().any(|e| e.contains("matches 2 elements")),
+        "{:?}",
+        rep.errors
+    );
+    let log = &rep.cleanup[0]["device"]["log"];
+    assert_eq!(
+        log.as_array().unwrap().len(),
+        3,
+        "no tap after the ambiguous match: {log}"
+    );
+}
+
+#[tokio::test]
+async fn failed_boot_runs_no_step() {
+    let (_dir, p) = app_world("fake-noboot", GREET);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert!(rep.steps.is_empty());
+    assert!(
+        rep.cleanup.is_empty(),
+        "nothing booted, so nothing to release"
+    );
+    let ev = events(&rep);
+    let failed = ev.iter().find(|e| e["type"] == "provision.failed").unwrap();
+    assert_eq!(failed["payload"]["id"], "phone");
+    assert!(!ev.iter().any(|e| e["type"] == "step.started"));
+}
+
+#[tokio::test]
+async fn a_device_that_will_not_stop_is_quarantined() {
+    let (_dir, p) = app_world("fake-stuck", GREET);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(
+        rep.status,
+        Status::Error,
+        "a passing scenario cannot hide a leak"
+    );
+    assert_eq!(rep.cleanup[0]["quarantined"], true);
+    assert!(rep.errors.iter().any(|e| e.contains("phone cleanup")));
+}
+
+#[tokio::test]
+async fn devices_stop_before_resources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = include_str!("../../../../examples/restaurant/world.yaml").replace(
+        "resources:",
+        "  phone:\n    adapter: android-app\n    config: {avd: fake, apk: app.apk, package: dev.fake}\nresources:",
+    );
+    fs::write(tmp.path().join("world.yaml"), world).unwrap();
+    fs::write(tmp.path().join("app.apk"), b"x").unwrap();
+    let scenarios = tmp.path().join("scenarios");
+    fs::create_dir(&scenarios).unwrap();
+    for name in ["payment_recovery", "payment_duplicate_negative"] {
+        let src = format!(
+            "{}/../../examples/restaurant/scenarios/{name}.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        fs::copy(src, scenarios.join(format!("{name}.yaml"))).unwrap();
+    }
+    let p = load(tmp.path().join("world.yaml")).unwrap();
+    let (_out, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    let order: Vec<_> = rep
+        .cleanup
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["phone", "cashier", "printer", "payment"]);
+    assert_eq!(rep.manifest["fidelity"], "mixed");
+}
+
+#[tokio::test]
+async fn a_boot_that_cannot_clean_up_is_quarantined_even_when_cancelled() {
+    let (_dir, p) = app_world("fake-leak", GREET);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert!(rep.steps.is_empty());
+    assert_eq!(rep.cleanup[0]["quarantined"], true);
+    assert_eq!(rep.cleanup[0]["error"], "delete: busy");
+}
+
+#[tokio::test]
+async fn expected_ambiguity_passes_without_errors() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: press, action: {actor: phone, operation: tap, selector: {id: greet}, expect_outcome: error}}
+  - {id: count, assert: {source: "ui:phone", query: elements, filter: {id: greet}, operator: count_equals, expected: 2}}
+"#;
+    let (_dir, p) = app_world("fake-twin", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass);
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
 }

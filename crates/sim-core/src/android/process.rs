@@ -1,25 +1,42 @@
 //! Only internal argument lists reach the trusted SDK binaries.
 use super::{AndroidError as Error, Result};
+use crate::process::{ProcError, output};
 use std::{
     env,
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command, sync::watch};
+use tokio::{process::Command, sync::watch};
 
 pub(super) fn discover(name: &str) -> Option<PathBuf> {
     let binary = format!("{name}{}", env::consts::EXE_SUFFIX);
+    let dir = match name {
+        "adb" => Some("platform-tools"),
+        "emulator" => Some("emulator"),
+        _ => None,
+    };
     let sdk = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
         .into_iter()
-        .filter(|_| name == "adb")
+        .filter(|_| dir.is_some())
         .filter_map(env::var_os)
-        .map(|p| PathBuf::from(p).join("platform-tools"));
+        .map(|p| PathBuf::from(p).join(dir.unwrap_or_default()));
     let path = env::var_os("PATH").unwrap_or_default();
     sdk.chain(env::split_paths(&path))
         .filter(|p| p.is_absolute())
         .map(|p| p.join(&binary))
         .find(|p| p.is_file())
+}
+
+/// A command with the ADB environment pinned, so every tool uses one server.
+pub(super) fn command(exe: &Path, adb: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .env("ADB", adb)
+        .env_remove("ANDROID_SERIAL")
+        .env_remove("ADB_SERVER_SOCKET")
+        .env_remove("ANDROID_ADB_SERVER_ADDRESS")
+        .env_remove("ANDROID_ADB_SERVER_PORT");
+    command
 }
 
 pub(super) struct Tools {
@@ -40,39 +57,17 @@ impl Tools {
         deadline: Duration,
         cancellable: bool,
     ) -> Result<Vec<u8>> {
-        let mut cancel = self.cancel.clone();
-        if cancellable && *cancel.borrow() {
-            return Err(Error::Cancelled);
-        }
-        let mut child = Command::new(exe)
-            .args(args)
-            .env("ADB", &self.adb)
-            .env_remove("ANDROID_SERIAL")
-            .env_remove("ADB_SERVER_SOCKET")
-            .env_remove("ANDROID_ADB_SERVER_ADDRESS")
-            .env_remove("ANDROID_ADB_SERVER_PORT")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stream = child.stdout.take().expect("piped stdout").take(limit + 1);
-        let mut out = Vec::new();
-        let result = tokio::select! {
-            biased;
-            Ok(_) = cancel.wait_for(|v|*v), if cancellable=>Err(Error::Cancelled),
-            _ = tokio::time::sleep(deadline)=>Err(Error::Timeout),
-            result=async {
-                stream.read_to_end(&mut out).await?;
-                if out.len() as u64 > limit{return Err(Error::Overflow)}
-                let status=child.wait().await?;
-                if !status.success(){return Err(Error::Exit(status.code()))}
-                Ok(out)
-            }=>result,
-        };
-        if result.is_err() && child.try_wait()?.is_none() {
-            child.kill().await?;
-        }
-        result
+        let mut cmd = command(exe, &self.adb);
+        cmd.args(args);
+        let cancel = cancellable.then(|| self.cancel.clone());
+        output(cmd, limit, deadline, cancel)
+            .await
+            .map_err(|e| match e {
+                ProcError::Cancelled => Error::Cancelled,
+                ProcError::Timeout => Error::Timeout,
+                ProcError::Overflow => Error::Overflow,
+                ProcError::Exit(code, _) => Error::Exit(code),
+                ProcError::Io(e) => Error::Io(e),
+            })
     }
 }

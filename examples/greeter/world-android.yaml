@@ -1,0 +1,21 @@
+sws_version: "0.1.0"
+metadata:
+  id: greeter_android
+  name: Greeter on an Android emulator
+  version: "0.1.0"
+world:
+  seed: 7
+  clock: monotonic
+  isolation: local
+actors:
+  phone:
+    adapter: android-app
+    config:
+      # An existing AVD. It boots read-only, so it never changes on disk.
+      avd: worldspindle_phone
+      apk: apps/greeter.apk
+      package: dev.worldspindle.greeter
+resources: {}
+scenarios:
+  - scenarios/greet.yaml
+  - scenarios/greet_wrong_name_negative.yaml
