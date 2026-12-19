@@ -1,9 +1,12 @@
-//! The registry alone owns adapter state. No task can mutate a ledger concurrently.
+//! The registry alone owns adapter state. Protocol servers share a resource's state
+//! behind a mutex that no await holds, so commits stay atomic.
+use crate::protocol::{self, Endpoint, Event, Task};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sim_spec::*;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::SocketAddr};
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Error)]
 pub(crate) enum AdapterError {
@@ -41,38 +44,50 @@ pub(crate) struct Receipt {
     pub raw: Vec<u8>,
 }
 
-pub(crate) enum Snapshot<'a> {
-    Actor,
-    Payment {
-        captures: &'a [Capture],
-        active: Option<&'a str>,
-    },
-    Printer(&'a [Receipt]),
-}
-impl Snapshot<'_> {
-    pub fn view(&self) -> Value {
-        match self {
-            Self::Actor => Value::Null,
-            Self::Payment { captures, active } => {
-                json!({"captures":captures,"total_minor":captures.iter().map(|c|c.amount_minor).sum::<i64>(),"active_fault":active})
-            }
-            Self::Printer(rows) => json!({"receipts":rows}),
-        }
-    }
+/// Read-only resource state: the assertion view, the active fault and raw print jobs.
+pub(crate) struct Snapshot {
+    pub view: Value,
+    pub active: Option<String>,
+    pub raw: Vec<Vec<u8>>,
 }
 
-type Result<T> = std::result::Result<T, AdapterError>;
+pub(crate) type Result<T> = std::result::Result<T, AdapterError>;
 pub(crate) trait Adapter {
     fn describe(&self) -> &'static str;
     fn probe_capabilities(&self) -> &'static [&'static str];
+    fn fidelity(&self) -> &'static str {
+        "synthetic"
+    }
     fn provision(&mut self) -> Result<()> {
         Ok(())
     }
     fn execute(&mut self, request: Request<'_>) -> Result<Reply>;
-    fn observe(&self) -> Snapshot<'_>;
+    /// Actors return `None`.
+    fn observe(&self) -> Option<Snapshot>;
+    /// Loopback address of a provisioned protocol resource.
+    fn endpoint(&self) -> Option<SocketAddr> {
+        None
+    }
+    /// The server task. The runner aborts and awaits it before teardown.
+    fn take_task(&mut self) -> Option<Task> {
+        None
+    }
     fn teardown(&mut self) -> Result<()> {
         Ok(())
     }
+}
+
+/// The receipt the synthetic cashier prints, in-process or over TCP.
+pub(crate) fn escpos(args: &Args) -> Vec<u8> {
+    let amount = args.amount_minor;
+    format!(
+        "\x1b@ORDER {}\n{} {}.{:02}\n\n\x1dV\x00",
+        args.order_id,
+        args.currency,
+        amount / 100,
+        amount % 100
+    )
+    .into_bytes()
 }
 
 struct CashierAdapter {
@@ -95,21 +110,21 @@ impl Adapter for CashierAdapter {
             Operation::PrintReceipt => self.printer.clone(),
         }))
     }
-    fn observe(&self) -> Snapshot<'_> {
-        Snapshot::Actor
+    fn observe(&self) -> Option<Snapshot> {
+        None
     }
 }
 
 #[derive(Default)]
-struct Payment {
-    seed: u64,
+pub(crate) struct Payment {
+    pub seed: u64,
     by_key: BTreeMap<String, usize>,
     ledger: Vec<Capture>,
     fault: Option<(String, u32)>,
 }
 impl Payment {
     // No await or external I/O between key lookup, commit and response disposition.
-    fn submit(&mut self, args: &Args) -> Result<Reply> {
+    pub fn submit(&mut self, args: &Args) -> Result<Reply> {
         let key = args
             .idempotency_key
             .as_ref()
@@ -177,11 +192,14 @@ impl Adapter for Payment {
             _ => Err(AdapterError::Fault),
         }
     }
-    fn observe(&self) -> Snapshot<'_> {
-        Snapshot::Payment {
-            captures: &self.ledger,
-            active: self.fault.as_ref().map(|(id, _)| id.as_str()),
-        }
+    fn observe(&self) -> Option<Snapshot> {
+        let active = self.fault.as_ref().map(|(id, _)| id.clone());
+        let total: i64 = self.ledger.iter().map(|c| c.amount_minor).sum();
+        Some(Snapshot {
+            view: json!({"captures":self.ledger,"total_minor":total,"active_fault":active}),
+            active,
+            raw: vec![],
+        })
     }
     fn teardown(&mut self) -> Result<()> {
         if self.fault.is_some() {
@@ -213,14 +231,7 @@ impl Adapter for Printer {
         }
         let args = &a.args;
         let amount = args.amount_minor;
-        let raw = format!(
-            "\x1b@ORDER {}\n{} {}.{:02}\n\n\x1dV\x00",
-            args.order_id,
-            args.currency,
-            amount / 100,
-            amount % 100
-        )
-        .into_bytes();
+        let raw = escpos(args);
         let receipt = Receipt {
             receipt_id: format!("rcpt-{}-{}", self.seed, self.receipts.len() + 1),
             order_id: args.order_id.clone(),
@@ -236,8 +247,12 @@ impl Adapter for Printer {
             payload,
         ))
     }
-    fn observe(&self) -> Snapshot<'_> {
-        Snapshot::Printer(&self.receipts)
+    fn observe(&self) -> Option<Snapshot> {
+        Some(Snapshot {
+            view: json!({"receipts":self.receipts}),
+            active: None,
+            raw: self.receipts.iter().map(|r| r.raw.clone()).collect(),
+        })
     }
     fn teardown(&mut self) -> Result<()> {
         self.receipts.clear();
@@ -249,41 +264,75 @@ pub(crate) struct Registry {
     pub devices: BTreeMap<String, Box<dyn Adapter>>,
     pub order: Vec<String>,
     pub leases: Vec<String>,
+    /// Protocol events awaiting the journal. Only protocol adapters hold senders.
+    pub events: mpsc::UnboundedReceiver<Event>,
 }
 impl Registry {
     pub fn new(world: &World) -> Self {
         let (actor, config) = world.actors.first_key_value().expect("validated actor");
         let links = &config.config;
         let seed = world.world.seed;
-        let payment = links.payment_resource.clone();
-        let printer = links.printer_resource.clone();
+        let (tx, events) = mpsc::unbounded_channel();
+        let endpoints: BTreeMap<_, Endpoint> = world
+            .resources
+            .keys()
+            .map(|id| (id, Endpoint::default()))
+            .collect();
+        let payment = || Payment {
+            seed,
+            ..Default::default()
+        };
         let mut devices: BTreeMap<String, Box<dyn Adapter>> = BTreeMap::new();
-        devices.insert(
-            payment.0.clone(),
-            Box::new(Payment {
-                seed,
-                ..Default::default()
-            }),
-        );
-        devices.insert(
-            printer.0.clone(),
-            Box::new(Printer {
-                seed,
-                receipts: vec![],
-            }),
-        );
+        for (id, resource) in &world.resources {
+            let endpoint = endpoints[id].clone();
+            let device: Box<dyn Adapter> =
+                match resource {
+                    Resource::PaymentSandbox { .. } => Box::new(payment()),
+                    Resource::SyntheticPrinter { .. } => Box::new(Printer {
+                        seed,
+                        receipts: vec![],
+                    }),
+                    Resource::HttpPaymentSandbox { currency } => Box::new(
+                        protocol::HttpPayment::new(id, currency, payment(), endpoint, tx.clone()),
+                    ),
+                    Resource::EscposTcpPrinter {} => {
+                        Box::new(protocol::TcpPrinter::new(id, seed, endpoint, tx.clone()))
+                    }
+                    Resource::TcpFaultProxy { upstream } => Box::new(protocol::Proxy::new(
+                        id,
+                        upstream,
+                        endpoints[upstream].clone(),
+                        endpoint,
+                        tx.clone(),
+                    )),
+                };
+            devices.insert(id.0.clone(), device);
+        }
         devices.insert(
             actor.0.clone(),
             Box::new(CashierAdapter {
-                payment: payment.clone(),
-                printer: printer.clone(),
+                payment: links.payment_resource.clone(),
+                printer: links.printer_resource.clone(),
             }),
         );
+        // Upstreams, then proxies, then the actor. Cleanup releases leases in reverse.
+        let mut order: Vec<_> = world.resources.iter().collect();
+        order.sort_by_key(|(_, r)| matches!(r, Resource::TcpFaultProxy { .. }));
+        let mut order: Vec<String> = order.into_iter().map(|(id, _)| id.0.clone()).collect();
+        order.push(actor.0.clone());
         Self {
             devices,
-            order: vec![payment.0, printer.0, actor.0.clone()],
+            order,
             leases: vec![],
+            events,
         }
+    }
+    /// The loopback address of a leased protocol resource.
+    pub fn endpoint(&self, id: &str) -> Option<SocketAddr> {
+        if !self.leases.iter().any(|s| s == id) {
+            return None;
+        }
+        self.devices.get(id)?.endpoint()
     }
     pub fn execute(&mut self, id: &str, r: Request<'_>) -> Result<Reply> {
         if !self.leases.iter().any(|s| s == id) {

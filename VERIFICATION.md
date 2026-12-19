@@ -58,3 +58,31 @@ The lab adds httparse 1.10.1 and, through Tokio's networking, socket2 0.6.7. The
 An independent read-only review found that a listener I/O error ended the run before the manifest was written. `run` now writes the manifest with the failed service as its `reason` and the error text, then returns `LabError::Service` with the manifest path. The CLI still exits 2. A test makes the printer fail on an existing job file and checks the manifest. The review also noted two edge cases that were left unchanged. A request that ends its headers with bare LF waits for the five-second deadline and gets no reply. More than 32 headers gets 400 rather than 431.
 
 No Linux or Windows host was used locally. Hosted CI covers Linux.
+
+# v0.3 protocol resources · 18 December 2026
+
+Checked on macOS 27.3 arm64 with Rust and Cargo 1.100.0 against [ADR 0004](docs/adr/0004-protocol-resources.md).
+
+| Command | Observed result |
+| --- | --- |
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 42 passed, 0 failed, 1 ignored live Android test. Twelve tests are new and the CLI test now covers both worlds |
+| sim-core library suite, 60 repeats | 0 failures |
+| CLI test, 20 repeats | 0 failures |
+| `sim-cli run examples/restaurant-protocol/world.yaml --scenario payment_recovery` | PASS, exit 0 |
+| `sim-cli run examples/restaurant-protocol/world.yaml --scenario payment_duplicate_negative` | Expected FAIL, exit 1, two captures totalling 4900 |
+
+Hosted CI on pull request #3 ([run 50219462125](https://github.com/chengboonrong/worldspindle/actions/runs/50219462125)) checked `0daab37` on ubuntu-24.04. Format and Clippy passed, and `cargo test --workspace --locked` reported 42 passed, 0 failed and 1 ignored. The Android 35 emulator jobs for the pixel_5 and pixel_tablet profiles passed the live Android test.
+
+In the passing run, the sandbox journaled `payment.captured` before the proxy journaled `proxy.response_dropped`. The cashier recorded `outcome_unknown`, and the retry reconciled the same `txn-42-1`. The printer's own `printer.job_received` followed the cashier's print claim. `receipt-1.bin` matched the 31 v0.1 bytes. In both runs each scenario's idempotency keys appeared in no artifact, all artifact digests matched, and the SQLite journal passed its integrity check with as many rows as the JSONL export. Protocol events carried a null `causation_id` and came before the first cleanup record. Cleanup released cashier, proxy, printer and sandbox in that order, and connecting to each recorded endpoint afterwards failed.
+
+An independent read-only review reported three medium and two low findings. Evidence was taken while servers still ran, the printer accepted unlimited connections, and protocol events carried the drain time and the current step. Every server now stops before the journal is drained and evidence is collected. Each server ends after 256 connections with a `*.quota_exhausted` event. Servers stamp `occurred_at` themselves and leave `causation_id` null. The CLI test now scans every artifact for each scenario's keys. The per-adapter `fidelity` manifest key, which v0.1 runs now also carry, is additive and recorded in the ADR.
+
+A flood check sent printer jobs from about 30 ms before an idle step's deadline. In six of six runs the journal and the printer's observed state agreed on rejected jobs, and no protocol row followed cleanup.
+
+The repeats exposed a flaky teardown check inherited from the lab preview. At `a6118b8`, `lab::tests::independent_print_observation_scoped_loss_and_teardown` failed in 3 of 60 library runs, and in none of 60 with the android tests skipped. Those tests spawn child processes from the same test binary. A spawned child can briefly hold a copy of a listener's descriptor, so a listener our code has closed still accepts for a moment. A standalone check connected to 2,243 of 24,025 just-closed listeners while three threads spawned `/bin/echo`, and to none of 45,999 without them. The new protocol tests that use closed ports failed the same way. Each such check now goes through `assert_refused`, which requires a real refusal within about one second. A test shows that a live listener still fails it.
+
+A second independent review of this fix agreed with the diagnosis. It found that the retry cannot catch a listener closed just after a run returns, which the old single probe also caught only by chance. A new runner test now checks the rule itself. One test server reports whether its task is still running when evidence is read. A second server that has already failed must be quarantined. The test failed when evidence was collected before servers stopped, and again when server errors were ignored. On Linux, where ports are assigned at random, `dead_upstream_never_passes` keeps a small chance per run that another socket reuses its freed port.
+
+Not covered: Windows hosts, repeat runs and evidence checks on Linux, cargo-deny (not installed locally; no dependencies were added), real apps or emulators calling these endpoints, and general HTTP route mocks.

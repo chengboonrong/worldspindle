@@ -81,22 +81,38 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
     if world.resources.contains_key(&ResourceId(actor.0.clone())) {
         return Err(invalid("actors", "actor/resource ID collision"));
     }
-    if !matches!(
-        world.resources.get(&links.payment_resource),
-        Some(Resource::PaymentSandbox { .. })
-    ) {
+    // A proxy forwards to one HTTP sandbox, so the graph stays acyclic with depth two.
+    for (id, resource) in &world.resources {
+        if let Resource::TcpFaultProxy { upstream } = resource
+            && !matches!(
+                world.resources.get(upstream),
+                Some(Resource::HttpPaymentSandbox { .. })
+            )
+        {
+            return Err(invalid(
+                &format!("resources.{id}.config.upstream"),
+                "expected http-payment-sandbox",
+            ));
+        }
+    }
+    let payment = match world.resources.get(&links.payment_resource) {
+        Some(Resource::TcpFaultProxy { upstream }) => world.resources.get(upstream),
+        other => other,
+    };
+    if !payment.is_some_and(Resource::is_payment) {
         return Err(invalid(
             "actors.config.payment_resource",
-            "expected payment-sandbox",
+            "expected a payment sandbox or a proxy to one",
         ));
     }
-    if !matches!(
-        world.resources.get(&links.printer_resource),
-        Some(Resource::SyntheticPrinter { .. })
-    ) {
+    if !world
+        .resources
+        .get(&links.printer_resource)
+        .is_some_and(Resource::is_printer)
+    {
         return Err(invalid(
             "actors.config.printer_resource",
-            "expected synthetic-printer",
+            "expected synthetic-printer or escpos-tcp-printer",
         ));
     }
     for cap in &world.requirements {
@@ -207,12 +223,13 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
                     token(&f.id) && faults.insert(f.id.clone()) && active.is_none(),
                     "invalid, duplicate or overlapping fault",
                 )?;
+                let effect = match w.resources.get(&f.resource) {
+                    Some(Resource::TcpFaultProxy { .. }) => "drop_response",
+                    Some(r) if r.is_payment() => "capture_then_drop_response",
+                    _ => "",
+                };
                 check(
-                    matches!(
-                        w.resources.get(&f.resource),
-                        Some(Resource::PaymentSandbox { .. })
-                    ) && f.effect == "capture_then_drop_response"
-                        && (1..=256).contains(&f.params.count),
+                    !effect.is_empty() && f.effect == effect && (1..=256).contains(&f.params.count),
                     "invalid fault resource, effect or count",
                 )?;
                 active = Some(f.id.clone());
@@ -237,7 +254,12 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
                     (1..=i64::MAX / 256).contains(&args.amount_minor),
                     "invalid args.amount_minor",
                 )?;
-                check(w.resources.values().any(|r|matches!(r,Resource::PaymentSandbox{currency} if currency==&args.currency)),"args.currency differs from sandbox")?;
+                check(
+                    w.resources
+                        .values()
+                        .any(|r| r.currency() == Some(args.currency.as_str())),
+                    "args.currency differs from sandbox",
+                )?;
                 check(
                     match a.operation {
                         Operation::SubmitPayment => {
@@ -258,11 +280,13 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
             }
             Primitive::Assert(a) => {
                 let source = match a.source.strip_prefix("resource:") {
-                    Some(key) => matches!(
-                        (w.resources.get(&ResourceId(key.into())), a.query.as_deref()),
-                        (Some(Resource::PaymentSandbox { .. }), Some("captures"))
-                            | (Some(Resource::SyntheticPrinter { .. }), Some("receipts"))
-                    ),
+                    Some(key) => {
+                        match (w.resources.get(&ResourceId(key.into())), a.query.as_deref()) {
+                            (Some(r), Some("captures")) => r.is_payment(),
+                            (Some(r), Some("receipts")) => r.is_printer(),
+                            _ => false,
+                        }
+                    }
                     None => a.source == "journal" && a.query.is_none(),
                 };
                 check(
@@ -287,7 +311,8 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
         steps,
     })
 }
-fn token(s: &str) -> bool {
+/// Bounded identifier alphabet shared by scenario arguments and protocol requests.
+pub fn token(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))

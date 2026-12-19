@@ -4,12 +4,26 @@ use std::{fs, process::Command};
 
 #[test]
 fn original_packages_through_cli() {
-    let root = tempfile::tempdir().unwrap();
     let cli = || Command::new(env!("CARGO_BIN_EXE_sim-cli"));
-    let world = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/restaurant/world.yaml"
-    );
+    // The protocol world runs the same story over loopback sockets.
+    for (example, cleanup) in [
+        ("restaurant", &["cashier", "printer", "payment"][..]),
+        (
+            "restaurant-protocol",
+            &["cashier", "payment_link", "printer", "payment"],
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let world = format!(
+            "{}/../../examples/{example}/world.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let world = world.as_str();
+        check(cli, world, root.path(), cleanup);
+    }
+}
+
+fn check(cli: impl Fn() -> Command, world: &str, root: &std::path::Path, cleanup: &[&str]) {
     assert!(
         cli()
             .args(["validate", world])
@@ -18,11 +32,25 @@ fn original_packages_through_cli() {
             .status
             .success()
     );
-    for (name, code, status, count, total) in [
-        ("payment_recovery", 0, "PASS", 1, 2450),
-        ("payment_duplicate_negative", 1, "FAIL", 2, 4900),
+    for (name, code, status, count, total, keys) in [
+        (
+            "payment_recovery",
+            0,
+            "PASS",
+            1,
+            2450,
+            &["ord-1001-pay-1"][..],
+        ),
+        (
+            "payment_duplicate_negative",
+            1,
+            "FAIL",
+            2,
+            4900,
+            &["ord-1002-pay-1", "ord-1002-pay-2"],
+        ),
     ] {
-        let out = root.path().join(name);
+        let out = root.join(name);
         let output = cli()
             .args(["run", world, "--scenario", name, "--out"])
             .arg(&out)
@@ -46,15 +74,22 @@ fn original_packages_through_cli() {
         assert_eq!(report["assertions"][0]["actual"], count);
         assert_eq!(report["faults"][0]["state"], "activated");
         assert_eq!(report["faults"][1]["verified"], true);
-        for (i, id) in ["cashier", "printer", "payment"].iter().enumerate() {
+        assert_eq!(report["cleanup"].as_array().unwrap().len(), cleanup.len());
+        for (i, id) in cleanup.iter().enumerate() {
             assert_eq!(report["cleanup"][i]["id"], *id);
             assert_eq!(report["cleanup"][i]["ok"], true);
         }
         for (file, digest) in report["artifacts"].as_object().unwrap() {
             assert_eq!(sha256(&read(file)), digest.as_str().unwrap());
         }
+        // Idempotency keys cross the wire in the protocol world but no artifact keeps them.
+        for file in fs::read_dir(&dir).unwrap() {
+            let bytes = fs::read(file.unwrap().path()).unwrap();
+            for key in keys {
+                assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()));
+            }
+        }
         let data = String::from_utf8(read("events.jsonl")).unwrap();
-        assert!(!data.contains("ord-1001-pay-1"));
         let events: Vec<Value> = data
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())
@@ -90,7 +125,7 @@ fn original_packages_through_cli() {
     assert_eq!(
         cli()
             .args(["run", world, "--scenario", "missing", "--out"])
-            .arg(root.path())
+            .arg(root)
             .output()
             .unwrap()
             .status

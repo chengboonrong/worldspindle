@@ -1,0 +1,30 @@
+sws_version: "0.1.0"
+metadata:
+  id: restaurant_lab_v03
+  name: Restaurant Lab (v0.3 Loopback Protocol)
+  version: "0.3.0"
+world:
+  seed: 42
+  clock: monotonic
+  isolation: local
+actors:
+  cashier:
+    adapter: synthetic-cashier
+    config:
+      payment_resource: payment_link
+      printer_resource: printer
+resources:
+  payment:
+    adapter: http-payment-sandbox
+    config:
+      currency: MYR
+  payment_link:
+    adapter: tcp-fault-proxy
+    config:
+      upstream: payment
+  printer:
+    adapter: escpos-tcp-printer
+    config: {}
+scenarios:
+  - scenarios/payment_recovery.yaml
+  - scenarios/payment_duplicate_negative.yaml

@@ -197,8 +197,8 @@ impl Adapter for Broken {
     fn execute(&mut self, _: Request<'_>) -> std::result::Result<Reply, AdapterError> {
         Err(AdapterError::Unsupported)
     }
-    fn observe(&self) -> Snapshot<'_> {
-        Snapshot::Actor
+    fn observe(&self) -> Option<Snapshot> {
+        None
     }
     fn teardown(&mut self) -> std::result::Result<(), AdapterError> {
         Err(AdapterError::Unavailable("cleanup".into()))
@@ -239,6 +239,87 @@ async fn cleanup_failure_overrides_pass_and_continues() {
     assert!(events.contains("\"quarantined\":true"));
 }
 
+// A server task that runs until the runner stops it, or that has already failed.
+struct Server {
+    fail: bool,
+    alive: std::sync::Arc<()>,
+    task: Option<protocol::Task>,
+}
+impl Adapter for Server {
+    fn describe(&self) -> &'static str {
+        "test"
+    }
+    fn probe_capabilities(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn provision(&mut self) -> std::result::Result<(), AdapterError> {
+        let alive = self.alive.clone();
+        self.task = Some(if self.fail {
+            // A blocking task cannot be aborted once started, so its error must surface.
+            let (started, wait) = std::sync::mpsc::channel();
+            let task = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                Err(std::io::Error::other("boom"))
+            });
+            wait.recv().unwrap();
+            task
+        } else {
+            tokio::spawn(async move {
+                let _alive = alive;
+                std::future::pending().await
+            })
+        });
+        Ok(())
+    }
+    fn execute(&mut self, _: Request<'_>) -> std::result::Result<Reply, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+    fn observe(&self) -> Option<Snapshot> {
+        let serving = std::sync::Arc::strong_count(&self.alive) > 1;
+        Some(Snapshot {
+            view: json!({ "serving": serving }),
+            active: None,
+            raw: vec![],
+        })
+    }
+    fn take_task(&mut self) -> Option<protocol::Task> {
+        self.task.take()
+    }
+    fn teardown(&mut self) -> std::result::Result<(), AdapterError> {
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn servers_stop_before_evidence_and_failures_are_kept() {
+    for fail in [false, true] {
+        let mut p = package();
+        steps(&mut p).retain(|s| {
+            ![
+                "print_receipt",
+                "wait_receipt_event",
+                "assert_single_receipt",
+            ]
+            .contains(&&*s.id.0)
+        });
+        let (_tmp, _tx, mut r) = setup(&p);
+        let server = Server {
+            fail,
+            alive: Default::default(),
+            task: None,
+        };
+        r.registry
+            .devices
+            .insert("printer".into(), Box::new(server));
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.observations["printer"]["serving"], false);
+        assert_eq!(rep.cleanup[1]["id"], "printer");
+        assert_eq!(rep.cleanup[1]["quarantined"], fail);
+        let status = if fail { Status::Error } else { Status::Pass };
+        assert_eq!(rep.status, status, "{:?}", rep.errors);
+        assert_eq!(rep.errors.iter().any(|e| e.contains("server: boom")), fail);
+    }
+}
+
 #[tokio::test]
 async fn seeded_domain_ids_and_isolated_runs() {
     let mut p = package();
@@ -258,4 +339,115 @@ async fn seeded_domain_ids_and_isolated_runs() {
         first.observations["printer"]["receipts"][0]["receipt_id"],
         third.observations["printer"]["receipts"][0]["receipt_id"]
     );
+}
+
+fn protocol_world() -> Package {
+    load(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/restaurant-protocol/world.yaml"
+    ))
+    .unwrap()
+}
+#[tokio::test]
+async fn protocol_world_recovers_over_loopback_and_closes_endpoints() {
+    let p = protocol_world();
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(rep.observations["payment"]["total_minor"], 2450);
+    assert_eq!(rep.observations["payment_link"]["dropped"], 1);
+    assert_eq!(rep.manifest["adapters"]["printer"]["fidelity"], "protocol");
+    assert_eq!(
+        fs::read(rep.directory.join("receipt-1.bin")).unwrap(),
+        b"\x1b@ORDER ORD-1001\nMYR 24.50\n\n\x1dV\x00"
+    );
+    let events = fs::read_to_string(rep.directory.join("events.jsonl")).unwrap();
+    let rows: Vec<Value> = events
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let protocol = |kind: &str| {
+        rows.iter()
+            .any(|e| e["type"] == kind && e["provenance"]["fidelity"] == "protocol")
+    };
+    assert!(protocol("proxy.response_dropped") && protocol("printer.job_received"));
+    // Server events keep their own time, name no causing step and precede cleanup.
+    let cleanup = rows
+        .iter()
+        .position(|e| e["type"] == "cleanup.completed")
+        .unwrap();
+    for (i, e) in rows.iter().enumerate() {
+        if e["provenance"]["fidelity"] == "protocol" {
+            assert!(e["causation_id"].is_null() && i < cleanup, "{e}");
+            assert!(
+                e["occurred_at"].as_u64() <= e["observed_at"].as_u64(),
+                "{e}"
+            );
+        }
+    }
+    let endpoints: Vec<std::net::SocketAddr> = rows
+        .iter()
+        .filter_map(|e| e["payload"]["endpoint"].as_str()?.parse().ok())
+        .collect();
+    assert_eq!(endpoints.len(), 3);
+    for addr in endpoints {
+        crate::assert_refused(addr).await;
+    }
+}
+#[tokio::test]
+async fn protocol_wait_cannot_reuse_a_consumed_job() {
+    let mut p = protocol_world();
+    steps(&mut p).push(wait("printer.job_received", 50));
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Timeout);
+    assert_eq!(rep.steps[5]["status"], "PASS");
+    assert_eq!(rep.cleanup.len(), 4);
+    assert!(rep.cleanup.iter().all(|c| c["ok"] == true));
+}
+#[tokio::test]
+async fn dead_upstream_never_passes() {
+    let p = protocol_world();
+    let (_tmp, _tx, mut r) = setup(&p);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    crate::assert_refused(closed).await;
+    let upstream = protocol::Endpoint::default();
+    upstream.set(closed).unwrap();
+    let link = protocol::Proxy::new(
+        &ResourceId("payment_link".into()),
+        &ResourceId("payment".into()),
+        upstream,
+        Default::default(),
+        tokio::sync::mpsc::unbounded_channel().0,
+    );
+    r.registry
+        .devices
+        .insert("payment_link".into(), Box::new(link));
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    // A lost link looks like a dropped reply, so only the same-key retry exposes it.
+    assert_eq!(rep.status, Status::Fail);
+    assert_eq!(rep.steps.len(), 4);
+    assert_eq!(rep.steps[3]["outcome"], "outcome_unknown");
+    assert_eq!(rep.observations["payment"]["captures"], json!([]));
+    assert_eq!(rep.observations["payment_link"]["failed"], 2);
+    assert!(rep.cleanup.iter().all(|c| c["ok"] == true));
+}
+#[tokio::test]
+async fn sandbox_fault_behind_the_link_loses_the_reply_upstream() {
+    let mut p = protocol_world();
+    let Primitive::InjectFault(f) = &mut steps(&mut p)[0].primitive else {
+        panic!()
+    };
+    f.resource = ResourceId("payment".into());
+    f.effect = "capture_then_drop_response".into();
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(rep.steps[1]["outcome"], "outcome_unknown");
+    assert_eq!(rep.observations["payment"]["total_minor"], 2450);
+    let link = &rep.observations["payment_link"];
+    assert_eq!([&link["dropped"], &link["forwarded"]], [0, 2]);
 }

@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Result, protocol::Event};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sim_spec::{ActorId, CommandId, EventId, Filter, RunId, WorldId};
@@ -42,15 +42,37 @@ impl Journal {
         })
     }
     pub fn append(&mut self, kind: &str, origin: &str, payload: Value) -> Result<()> {
+        let step = self.step.clone();
+        self.write(kind, origin, "synthetic", wall_ns(), step, payload)
+    }
+    /// A protocol event keeps the time its server stamped and names no causing step.
+    pub fn record(&mut self, e: Event) -> Result<()> {
+        self.write(
+            e.kind,
+            &e.origin,
+            "protocol",
+            e.occurred_at,
+            None,
+            e.payload,
+        )
+    }
+    fn write(
+        &mut self,
+        kind: &str,
+        origin: &str,
+        fidelity: &str,
+        occurred_at: u64,
+        causation: Option<CommandId>,
+        payload: Value,
+    ) -> Result<()> {
         let seq = self.seq + 1;
-        let now = wall_ns();
         let event = json!({
             "schema_version":"0.1.0","event_id":EventId(format!("{}-{seq}",self.run)),
             "run_id":self.run,"world_id":self.world,"sequence":seq,"actor_id":self.actor,
-            "type":kind,"occurred_at":now,"observed_at":wall_ns(),
+            "type":kind,"occurred_at":occurred_at,"observed_at":wall_ns(),
             "monotonic_offset_ns":self.start.elapsed().as_nanos() as u64,
-            "correlation_id":self.run,"causation_id":self.step,
-            "provenance":{"source":origin,"fidelity":"synthetic"},"payload":payload
+            "correlation_id":self.run,"causation_id":causation,
+            "provenance":{"source":origin,"fidelity":fidelity},"payload":payload
         });
         self.db.execute(
             "INSERT INTO events(sequence,event) VALUES(?1,?2)",

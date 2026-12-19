@@ -1,6 +1,6 @@
 //! A world and every listed scenario must validate before any provisioning.
 mod load;
-pub use load::{SpecError, load};
+pub use load::{SpecError, load, token};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -23,6 +23,7 @@ pub const CAPABILITIES: &[&str] = &[
     "capture_then_drop_response",
     "captures",
     "receipts",
+    "drop_response",
 ];
 
 #[derive(Debug)]
@@ -68,6 +69,32 @@ pub struct Links {
 pub enum Resource {
     PaymentSandbox { currency: String },
     SyntheticPrinter { encoding: String },
+    // Loopback protocol resources (ADR 0004).
+    HttpPaymentSandbox { currency: String },
+    EscposTcpPrinter {},
+    TcpFaultProxy { upstream: ResourceId },
+}
+impl Resource {
+    pub fn is_payment(&self) -> bool {
+        matches!(
+            self,
+            Self::PaymentSandbox { .. } | Self::HttpPaymentSandbox { .. }
+        )
+    }
+    pub fn is_printer(&self) -> bool {
+        matches!(
+            self,
+            Self::SyntheticPrinter { .. } | Self::EscposTcpPrinter {}
+        )
+    }
+    pub fn currency(&self) -> Option<&str> {
+        match self {
+            Self::PaymentSandbox { currency } | Self::HttpPaymentSandbox { currency } => {
+                Some(currency)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]

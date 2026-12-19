@@ -2,6 +2,7 @@ use crate::{
     Error, Report, Result, Status,
     adapters::*,
     journal::{self, Journal},
+    protocol,
 };
 use serde_json::{Value, json};
 use sim_spec::*;
@@ -61,15 +62,20 @@ impl Runner {
                 let info = json!({
                     "name": adapter.describe(),
                     "version": env!("CARGO_PKG_VERSION"),
-                    "capabilities": adapter.probe_capabilities()
+                    "capabilities": adapter.probe_capabilities(),
+                    "fidelity": adapter.fidelity()
                 });
                 (id, info)
             })
             .collect();
+        let synthetic = registry
+            .devices
+            .values()
+            .all(|a| a.fidelity() == "synthetic");
         let manifest = json!({"sws_version":"0.1.0","engine":env!("CARGO_PKG_VERSION"),
             "runtime":{"name":"in-process","version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"sqlite":rusqlite::version()},
             "adapters":adapters,"world":world,"inputs_sha256":package.hashes,
-            "fidelity":"synthetic","timestamp_unit":"unix_ns"});
+            "fidelity":if synthetic {"synthetic"} else {"mixed"},"timestamp_unit":"unix_ns"});
         let report = Report {
             run_id,
             world_id,
@@ -103,6 +109,26 @@ impl Runner {
             Err(e) => self.error(e),
         }
         self.journal.step = None;
+        // Stop every server, dependents first, before draining and taking evidence, so
+        // no job or event lands after the snapshot. A server that already failed is kept
+        // for its cleanup record.
+        let mut failed = BTreeMap::new();
+        for id in self.registry.leases.iter().rev() {
+            let device = self.registry.devices.get_mut(id).expect("owned adapter");
+            let Some(task) = device.take_task() else {
+                continue;
+            };
+            task.abort();
+            let error = match task.await {
+                Ok(Err(e)) => format!("server: {e}"),
+                Err(e) if e.is_panic() => "server panicked".into(),
+                _ => continue,
+            };
+            failed.insert(id.clone(), AdapterError::Unavailable(error));
+        }
+        if let Err(e) = self.drain() {
+            self.error(e)
+        }
         if let Some((handle, _)) = self.active.clone()
             && let Err(e) = self.restore(&handle, true)
         {
@@ -113,12 +139,9 @@ impl Runner {
         }
         // Cleanup cannot be cancelled. A storage error must not skip a lease.
         while let Some(id) = self.registry.leases.pop() {
-            let result = self
-                .registry
-                .devices
-                .get_mut(&id)
-                .expect("owned adapter")
-                .teardown();
+            let device = self.registry.devices.get_mut(&id).expect("owned adapter");
+            let stopped = failed.remove(&id).map_or(Ok(()), Err);
+            let result = device.teardown().and(stopped);
             let record = json!({"id":id,"ok":result.is_ok(),"quarantined":result.is_err(),"error":result.as_ref().err().map(ToString::to_string)});
             if let Err(e) = result {
                 self.error(e)
@@ -157,20 +180,27 @@ impl Runner {
         self.report.errors.push(e.to_string())
     }
 
+    /// Moves protocol events into the journal. Only the runner writes the journal.
+    fn drain(&mut self) -> Result<()> {
+        while let Ok(event) = self.registry.events.try_recv() {
+            self.journal.record(event)?;
+        }
+        Ok(())
+    }
+
     fn collect_evidence(&mut self) -> Result<()> {
+        let mut printed = 0;
         for key in &self.registry.leases {
-            let snap = self.registry.devices[key].observe();
-            if matches!(snap, Snapshot::Actor) {
+            let Some(snap) = self.registry.devices[key].observe() else {
                 continue;
+            };
+            for raw in &snap.raw {
+                printed += 1;
+                let name = format!("receipt-{printed}.bin");
+                fs::write(self.report.directory.join(&name), raw)?;
+                self.report.artifacts.insert(name, sha256(raw));
             }
-            self.report.observations.insert(key.clone(), snap.view());
-            if let Snapshot::Printer(receipts) = snap {
-                for (i, row) in receipts.iter().enumerate() {
-                    let name = format!("receipt-{}.bin", i + 1);
-                    fs::write(self.report.directory.join(&name), &row.raw)?;
-                    self.report.artifacts.insert(name, sha256(&row.raw));
-                }
-            }
+            self.report.observations.insert(key.clone(), snap.view);
         }
         Ok(())
     }
@@ -196,8 +226,12 @@ impl Runner {
                 return Err(e.into());
             }
             self.registry.leases.push(id.clone());
+            let mut record = json!({"id":id});
+            if let Some(addr) = adapter.endpoint() {
+                record["endpoint"] = json!(addr);
+            }
             self.journal
-                .append("provision.completed", "engine", json!({"id":id}))?;
+                .append("provision.completed", "engine", record)?;
         }
         let mut verdict = Status::Pass;
         for step in &scenario.steps {
@@ -205,6 +239,7 @@ impl Runner {
             if *self.cancel.borrow() {
                 return Ok(Status::Cancelled);
             }
+            self.drain()?;
             self.journal.step = Some(step.id.clone());
             self.journal
                 .append("step.started", "engine", json!({"id":step.id}))?;
@@ -281,7 +316,7 @@ impl Runner {
     }
     async fn execute(&mut self, step: &Step) -> Result<Status> {
         match &step.primitive {
-            Primitive::Action(a) => self.action(a),
+            Primitive::Action(a) => self.action(a).await,
             Primitive::InjectFault(f) => {
                 self.registry.execute(&f.resource.0, Request::Inject(f))?;
                 self.active = Some((f.id.clone(), f.resource.clone()));
@@ -292,19 +327,23 @@ impl Runner {
                 Ok(Status::Pass)
             }
             Primitive::Restore(r) => self.restore(&r.fault, false),
-            Primitive::WaitFor(w) => {
-                // All v0.1 producers are synchronous. After a miss only cancellation
-                // or the step deadline can wake this single-actor scheduler.
-                if !self.journal.consume(&w.event, &w.filter)? {
-                    return std::future::pending().await;
+            Primitive::WaitFor(w) => loop {
+                self.drain()?;
+                if self.journal.consume(&w.event, &w.filter)? {
+                    self.journal.append(
+                        "wait.matched",
+                        "engine",
+                        json!({"sequence":self.journal.cursor,"event":w.event}),
+                    )?;
+                    return Ok(Status::Pass);
                 }
-                self.journal.append(
-                    "wait.matched",
-                    "engine",
-                    json!({"sequence":self.journal.cursor,"event":w.event}),
-                )?;
-                Ok(Status::Pass)
-            }
+                // Protocol servers emit concurrently. Without them only cancellation
+                // or the step deadline can wake this single-actor scheduler.
+                let Some(event) = self.registry.events.recv().await else {
+                    return std::future::pending().await;
+                };
+                self.journal.record(event)?;
+            },
             Primitive::Assert(a) => self.assertion(&step.id, a),
         }
     }
@@ -312,10 +351,9 @@ impl Runner {
         let (_, resource) = self.active.as_ref().ok_or(AdapterError::Fault)?;
         self.registry
             .execute(&resource.0, Request::Restore(handle))?;
-        let verified = matches!(
-            self.registry.devices[&resource.0].observe(),
-            Snapshot::Payment { active: None, .. }
-        );
+        let verified = self.registry.devices[&resource.0]
+            .observe()
+            .is_some_and(|s| s.active.is_none());
         let record = json!({"id":handle,"resource":resource,"state":"restored","verified":verified,"automatic":automatic});
         self.report.faults.push(record.clone());
         self.journal.append("fault.restored", &resource.0, record)?;
@@ -325,7 +363,7 @@ impl Runner {
         self.active = None;
         Ok(Status::Pass)
     }
-    fn action(&mut self, a: &Action) -> Result<Status> {
+    async fn action(&mut self, a: &Action) -> Result<Status> {
         let Reply::Forward(target) = self.registry.execute(&a.actor.0, Request::Action(a))? else {
             return Err(AdapterError::Unsupported.into());
         };
@@ -334,13 +372,21 @@ impl Runner {
             &a.actor.0,
             json!({"operation":a.operation,"resource":target}),
         )?;
-        let Reply::Completed(outcome, event, payload) =
-            self.registry.execute(&target.0, Request::Action(a))?
-        else {
-            return Err(AdapterError::Unsupported.into());
+        let outcome = if let Some(addr) = self.registry.endpoint(&target.0) {
+            // The resource reports its own side of the exchange as protocol events.
+            let outcome = protocol::call(addr, a).await;
+            self.drain()?;
+            outcome
+        } else {
+            let Reply::Completed(outcome, event, payload) =
+                self.registry.execute(&target.0, Request::Action(a))?
+            else {
+                return Err(AdapterError::Unsupported.into());
+            };
+            self.journal.append(event, &target.0, payload)?;
+            outcome
         };
         self.action_outcome = Some(outcome);
-        self.journal.append(event, &target.0, payload)?;
         self.journal.append(
             "action.completed",
             &a.actor.0,
@@ -363,9 +409,9 @@ impl Runner {
                 .registry
                 .devices
                 .get(key)
-                .ok_or(AdapterError::Unsupported)?
-                .observe();
-            let mut view = snap.view();
+                .and_then(|d| d.observe())
+                .ok_or(AdapterError::Unsupported)?;
+            let mut view = snap.view;
             let query = a.query.as_deref().ok_or(AdapterError::Unsupported)?;
             let Value::Array(values) = view[query].take() else {
                 return Err(AdapterError::Unsupported.into());
