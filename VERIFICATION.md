@@ -34,3 +34,22 @@ The local run covered Linux. The GitHub workflow is a disabled template under `d
 - Workspace manifests, dependency lock and policy, CI, ADR, README, contribution and security notes accompany the original specifications.
 
 The next technical milestone is Android capability discovery and a minimal real-device-runtime smoke test per ROADMAP.md. Cargo registry publication and licensing remain undecided.
+
+# v0.3 lab preview · 19 December 2026
+
+Run locally on macOS 27.3 arm64 with Rust 1.100.0.
+
+| Command | Observed result |
+| --- | --- |
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 31 passed, 0 failed, 1 ignored (the live Android test) |
+| `cargo test -p sim-core --lib --locked`, 60 runs | 0 failures |
+| `sim-cli lab --seconds 10 --drop-first-response` | Stopped on the deadline, exit 0 |
+| `sim-cli lab --seconds 60`, then SIGINT | Stopped with reason `cancelled`, exit 0 |
+
+During the deadline run a separate client sent the 23-byte README job. `GET /receipts` on the mock listed it with SHA-256 `fde061e7…ddf4`, which matched the client's bytes and the saved `job-001.bin`. The preview read `Table 7\nMYR 24.50\n` with one cut. The first proxied `GET /health` got an empty reply (curl exit 52) and the second returned 200. The manifest recorded two upstream replies, one dropped and one forwarded. After the run all three ports refused connections.
+
+The repeats exposed a flaky teardown check. At `a6118b8`, `lab::tests::independent_print_observation_scoped_loss_and_teardown` failed in 2 of 60 library runs. The android tests in the same binary spawn child processes. A child can briefly hold a copy of a closed listener's descriptor, so the port still accepts for a moment. The check now goes through `assert_refused`, which requires a real refusal within about one second. A test shows that a live listener still fails it.
+
+cargo-deny was not rerun because this change adds no dependencies. No Linux or Windows host was used locally. Hosted CI covers Linux.
