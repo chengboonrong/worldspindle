@@ -1,6 +1,24 @@
-# Worldspindle v0.2 · Android diagnostics
+# Worldspindle · v0.3 protocol lab preview
 
 The [Android diagnostics guide](docs/ANDROID.md) covers emulator discovery, screen and UI capture, PID-specific logcat and interactive scrcpy mirroring. Run `cargo run --locked -p sim-cli -- android devices` to check your local tools.
+
+## v0.3 preview · Local protocol lab
+
+Run `cargo run --locked -p sim-cli -- lab --seconds 60 --drop-first-response` on a trusted host. Use only synthetic data. The CLI still reports the latest release version, 0.2.0. The first JSON line prints the ephemeral loopback addresses for the printer, HTTP mock and proxy. Use those addresses in a second terminal while the lab is running.
+
+```sh
+# Replace the example ports with the values in the ready event.
+printf '\033@Table 7\nMYR 24.50\n\035V\000' | nc -N 127.0.0.1 41001
+curl -i http://127.0.0.1:41002/receipts
+curl -i http://127.0.0.1:41003/health
+curl -i http://127.0.0.1:41003/health
+```
+
+- **Printer** accepts one job per connection, completed by EOF. The example uses OpenBSD netcat. The macOS `nc` uses `-N` for something else and does not half-close. There, pipe the same bytes to `python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1", 41001)); s.sendall(sys.stdin.buffer.read()); s.shutdown(socket.SHUT_WR); s.recv(1)'`. Raw bytes and SHA-256 digests are preserved. The preview supports printable ASCII, LF, CR, ESC @ and GS V with mode 0, 1, 48 or 49. Unknown or truncated commands stop the preview without losing the raw job. Each job is limited to 64 KiB and each run to 64 jobs.
+- **Mock** serves JSON for `GET /health` and `GET /receipts`. The receipt list exposes lengths and hashes only. Use HTTP/1.0 or HTTP/1.1, one request per connection, no request body or transfer encoding. The lab processes one connection per listener at a time, with a five-second deadline and an 8 KiB HTTP header limit.
+- **Proxy** routes only to this run's mock. With the flag above, the first successful proxied reply is discarded after the upstream read. The first proxied curl should report an empty reply. The second should return 200. Direct mock requests do not consume the fault. Without the flag every successful response is forwarded.
+
+The lab ends on Ctrl+C or after 1–600 seconds. Stop clients before ending the run. Incomplete jobs are discarded. The final JSON line points to the local manifest under `runs/` or `--out`. If a listener fails, the CLI still writes the manifest and exits 2 with an error that names it. The manifest includes receipt previews and may contain private input. This is a standalone loopback check. See [ADR 0003](docs/adr/0003-loopback-lab.md) for network and fidelity limits.
 
 ## v0.1 synthetic runner
 

@@ -7,7 +7,7 @@ use tokio::sync::watch;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Worldspindle · local SWS runner and Android diagnostics"
+    about = "Worldspindle · SWS runner, Android diagnostics and local protocol lab"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -15,6 +15,16 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Start a local TCP printer, HTTP mock and isolated fault proxy.
+    Lab {
+        #[arg(long, default_value_t=60, value_parser=clap::value_parser!(u16).range(1..=600))]
+        seconds: u16,
+        /// Drop the first successful response through the proxy only.
+        #[arg(long)]
+        drop_first_response: bool,
+        #[arg(long, default_value = "runs")]
+        out: PathBuf,
+    },
     /// Inspect an already running Android emulator.
     #[command(subcommand)]
     Android(android::AndroidCommand),
@@ -36,6 +46,28 @@ async fn main() -> ExitCode {
         .init();
     let command = Cli::parse().command;
     let (path, run) = match command {
+        Command::Lab {
+            seconds,
+            drop_first_response,
+            out,
+        } => {
+            let result = async {
+                let lab = sim_core::lab::Lab::bind(&out, drop_first_response).await?;
+                println!("{}", lab.ready()?);
+                lab.run(seconds, tokio::signal::ctrl_c()).await
+            }
+            .await;
+            return match result {
+                Ok(done) => {
+                    println!("{done}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ERROR {e}");
+                    ExitCode::from(2)
+                }
+            };
+        }
         Command::Android(subcommand) => return android::run(subcommand).await,
         Command::Validate { world } => (world, None),
         Command::Run {

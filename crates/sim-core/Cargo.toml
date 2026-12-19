@@ -12,7 +12,8 @@ serde_json.workspace = true
 sim-spec.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
+httparse = "1.10"
 rusqlite = { version = "0.44", features = ["bundled"] }
 tracing = "0.1"
 roxmltree = "0.21"
