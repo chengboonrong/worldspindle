@@ -73,14 +73,6 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
     let world_schema = schema(include_str!("../../../schemas/world.schema.json"))?;
     let scenario_schema = schema(include_str!("../../../schemas/scenario.schema.json"))?;
     let world: World = typed("world", read(&path, &world_schema, &mut hashes, "world")?)?;
-    let (actor, cashier) = world
-        .actors
-        .first_key_value()
-        .ok_or_else(|| invalid("actors", "missing actor"))?;
-    let links = &cashier.config;
-    if world.resources.contains_key(&ResourceId(actor.0.clone())) {
-        return Err(invalid("actors", "actor/resource ID collision"));
-    }
     // A proxy forwards to one HTTP sandbox, so the graph stays acyclic with depth two.
     for (id, resource) in &world.resources {
         if let Resource::TcpFaultProxy { upstream } = resource
@@ -95,25 +87,31 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
             ));
         }
     }
-    let payment = match world.resources.get(&links.payment_resource) {
-        Some(Resource::TcpFaultProxy { upstream }) => world.resources.get(upstream),
-        other => other,
-    };
-    if !payment.is_some_and(Resource::is_payment) {
-        return Err(invalid(
-            "actors.config.payment_resource",
-            "expected a payment sandbox or a proxy to one",
-        ));
-    }
-    if !world
-        .resources
-        .get(&links.printer_resource)
-        .is_some_and(Resource::is_printer)
-    {
-        return Err(invalid(
-            "actors.config.printer_resource",
-            "expected synthetic-printer or escpos-tcp-printer",
-        ));
+    for (actor, cashier) in &world.actors {
+        let links = &cashier.config;
+        if world.resources.contains_key(&ResourceId(actor.0.clone())) {
+            return Err(invalid("actors", "actor/resource ID collision"));
+        }
+        let payment = match world.resources.get(&links.payment_resource) {
+            Some(Resource::TcpFaultProxy { upstream }) => world.resources.get(upstream),
+            other => other,
+        };
+        if !payment.is_some_and(Resource::is_payment) {
+            return Err(invalid(
+                &format!("actors.{actor}.config.payment_resource"),
+                "expected a payment sandbox or a proxy to one",
+            ));
+        }
+        if !world
+            .resources
+            .get(&links.printer_resource)
+            .is_some_and(Resource::is_printer)
+        {
+            return Err(invalid(
+                &format!("actors.{actor}.config.printer_resource"),
+                "expected synthetic-printer or escpos-tcp-printer",
+            ));
+        }
     }
     for cap in &world.requirements {
         if !CAPABILITIES.contains(&cap.as_str()) {
@@ -196,31 +194,137 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
     for (k, value) in &vars {
         resolve(&mut value.clone(), &vars, &format!("{name}.variables.{k}"))?
     }
-    let mut ids = BTreeSet::new();
-    let mut faults = BTreeSet::new();
-    let mut active = None;
-    let mut steps = Vec::new();
-    for (i, mut item) in typed::<Vec<Value>>(name, v["steps"].take())?
-        .into_iter()
-        .enumerate()
-    {
-        let p = format!("{name}.steps[{i}]");
-        let mut map = item
-            .as_object_mut()
-            .ok_or_else(|| invalid(&p, "step object required"))?
-            .clone();
-        let id: CommandId = typed(&p, map.remove("id").unwrap_or_default())?;
-        if !ids.insert(id.clone()) {
-            return Err(invalid(&p, "duplicate step id"));
+    let mut parser = Parser {
+        vars,
+        w,
+        ids: BTreeSet::new(),
+        faults: BTreeSet::new(),
+        active: None,
+    };
+    let steps = parser.steps(&format!("{name}.steps"), v["steps"].take(), false)?;
+    Ok(Scenario {
+        id: typed(name, v["id"].take())?,
+        steps,
+    })
+}
+
+struct Parser<'a> {
+    vars: BTreeMap<String, Value>,
+    w: &'a World,
+    ids: BTreeSet<CommandId>,
+    faults: BTreeSet<String>,
+    active: Option<String>,
+}
+
+impl Parser<'_> {
+    fn steps(&mut self, path: &str, v: Value, in_branch: bool) -> Result<Vec<Step>> {
+        let mut steps = Vec::new();
+        for (i, item) in typed::<Vec<Value>>(path, v)?.into_iter().enumerate() {
+            let p = format!("{path}[{i}]");
+            let Value::Object(mut map) = item else {
+                return Err(invalid(&p, "step object required"));
+            };
+            let id: CommandId = typed(&p, map.remove("id").unwrap_or_default())?;
+            if !self.ids.insert(id.clone()) {
+                return Err(invalid(&p, "duplicate step id"));
+            }
+            if self.ids.len() > 256 {
+                return Err(invalid(&p, "more than 256 steps"));
+            }
+            let primitive = match map.remove("parallel") {
+                Some(_) if in_branch => return Err(invalid(&p, "parallel blocks cannot nest")),
+                Some(block) => Primitive::Parallel(self.parallel(&format!("{p}.parallel"), block)?),
+                None => {
+                    let mut body = Value::Object(map);
+                    resolve(&mut body, &self.vars, &p)?;
+                    let primitive: Primitive = typed(&p, body)?;
+                    self.check(&p, &primitive, in_branch)?;
+                    primitive
+                }
+            };
+            steps.push(Step { id, primitive });
         }
-        let mut body = Value::Object(map);
-        resolve(&mut body, &vars, &p)?;
-        let primitive: Primitive = typed(&p, body)?;
-        let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(invalid(&p, msg)) };
-        match &primitive {
+        Ok(steps)
+    }
+
+    // Branches parse in order and share the fault state, which is exact
+    // because only one branch may touch faults.
+    fn parallel(&mut self, p: &str, mut v: Value) -> Result<Parallel> {
+        let on_failure = typed(p, v["on_failure"].take())?;
+        let mut branches: Vec<Branch> = Vec::new();
+        for (i, mut b) in typed::<Vec<Value>>(p, v["branches"].take())?
+            .into_iter()
+            .enumerate()
+        {
+            let bp = format!("{p}.branches[{i}]");
+            let id: String = typed(&bp, b["id"].take())?;
+            if branches.iter().any(|x| x.id == id) {
+                return Err(invalid(&bp, "duplicate branch id"));
+            }
+            let steps = self.steps(&format!("{bp}.steps"), b["steps"].take(), true)?;
+            branches.push(Branch { id, steps });
+        }
+        let faulted = branches.iter().filter(|b| {
+            b.steps.iter().any(|s| {
+                matches!(
+                    s.primitive,
+                    Primitive::InjectFault(_) | Primitive::Restore(_)
+                )
+            })
+        });
+        if faulted.count() > 1 {
+            return Err(invalid(p, "only one branch may inject or restore faults"));
+        }
+        // A barrier waits for every branch that names it, and each of those
+        // branches must first pass its earlier barriers. A cycle never releases,
+        // and a branch that reaches a barrier twice waits on itself.
+        let mut parties: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut before = BTreeSet::new();
+        for b in &branches {
+            let names: Vec<&str> = (b.steps.iter())
+                .filter_map(|s| match &s.primitive {
+                    Primitive::Barrier(x) => Some(x.name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for n in &names {
+                *parties.entry(n).or_default() += 1;
+            }
+            before.extend(names.windows(2).map(|w| (w[0], w[1])));
+        }
+        if let Some(n) = parties.iter().find_map(|(n, c)| (*c < 2).then_some(n)) {
+            return Err(invalid(
+                p,
+                format!("barrier {n} needs at least two branches"),
+            ));
+        }
+        let mut waiting: BTreeSet<&str> = parties.into_keys().collect();
+        while let Some(n) = waiting
+            .iter()
+            .copied()
+            .find(|n| !before.iter().any(|(a, b)| b == n && waiting.contains(a)))
+        {
+            waiting.remove(n);
+        }
+        if !waiting.is_empty() {
+            return Err(invalid(
+                p,
+                format!("barriers {waiting:?} wait on each other"),
+            ));
+        }
+        Ok(Parallel {
+            on_failure,
+            branches,
+        })
+    }
+
+    fn check(&mut self, p: &str, primitive: &Primitive, in_branch: bool) -> Result<()> {
+        let w = self.w;
+        let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(invalid(p, msg)) };
+        match primitive {
             Primitive::InjectFault(f) => {
                 check(
-                    token(&f.id) && faults.insert(f.id.clone()) && active.is_none(),
+                    token(&f.id) && self.faults.insert(f.id.clone()) && self.active.is_none(),
                     "invalid, duplicate or overlapping fault",
                 )?;
                 let effect = match w.resources.get(&f.resource) {
@@ -232,10 +336,10 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
                     !effect.is_empty() && f.effect == effect && (1..=256).contains(&f.params.count),
                     "invalid fault resource, effect or count",
                 )?;
-                active = Some(f.id.clone());
+                self.active = Some(f.id.clone());
             }
             Primitive::Restore(r) => check(
-                active.take().as_ref() == Some(&r.fault),
+                self.active.take().as_ref() == Some(&r.fault),
                 "restore.fault is not active",
             )?,
             Primitive::Action(a) => {
@@ -303,13 +407,14 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
                     "invalid assertion field or expected value",
                 )?;
             }
+            Primitive::Barrier(b) => check(
+                in_branch && token(&b.name) && (1..=60000).contains(&b.timeout_ms),
+                "barrier needs a parallel branch, a token name and timeout_ms 1..60000",
+            )?,
+            Primitive::Parallel(_) => unreachable!("built by the loader, never deserialized"),
         }
-        steps.push(Step { id, primitive });
+        Ok(())
     }
-    Ok(Scenario {
-        id: typed(name, v["id"].take())?,
-        steps,
-    })
 }
 /// Bounded identifier alphabet shared by scenario arguments and protocol requests.
 pub fn token(s: &str) -> bool {

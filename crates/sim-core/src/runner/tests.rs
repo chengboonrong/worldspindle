@@ -451,3 +451,278 @@ async fn sandbox_fault_behind_the_link_loses_the_reply_upstream() {
     let link = &rep.observations["payment_link"];
     assert_eq!([&link["dropped"], &link["forwarded"]], [0, 2]);
 }
+
+/// The two-till world with one scenario built from `steps` (JSON is YAML).
+fn tills(steps: Value) -> (TempDir, Package) {
+    let tmp = tempfile::tempdir().unwrap();
+    let world = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/restaurant-tills/world.yaml"
+    ))
+    .unwrap();
+    let (world, _) = world.split_once("scenarios:\n").unwrap();
+    let case = json!({"sws_version":"0.1.0","id":CASE,"steps":steps});
+    fs::write(
+        tmp.path().join("world.yaml"),
+        format!("{world}scenarios: [case.yaml]\n"),
+    )
+    .unwrap();
+    fs::write(tmp.path().join("case.yaml"), case.to_string()).unwrap();
+    let p = load(tmp.path().join("world.yaml")).unwrap();
+    (tmp, p)
+}
+async fn run_tills(steps: Value) -> (TempDir, Report, Vec<Value>) {
+    let (tmp, p) = tills(steps);
+    let (_tx, rx) = watch::channel(false);
+    let rep = run(&p, CASE, tmp.path(), rx).await.unwrap();
+    let events = journal_of(&rep);
+    (tmp, rep, events)
+}
+fn journal_of(rep: &Report) -> Vec<Value> {
+    let data = fs::read_to_string(rep.directory.join("events.jsonl")).unwrap();
+    data.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+fn block(on_failure: &str, branches: Value) -> Value {
+    json!({"id":"block","parallel":{"on_failure":on_failure,"branches":branches}})
+}
+fn pay(id: &str, actor: &str, order: &str, expect: &str) -> Value {
+    json!({"id":id,"action":{"actor":actor,"operation":"submit_payment","expect_outcome":expect,
+        "args":{"order_id":order,"idempotency_key":format!("{order}-key"),"amount_minor":100,"currency":"MYR"}}})
+}
+fn gate(id: &str, timeout_ms: u64) -> Value {
+    json!({"id":id,"barrier":{"name":"met","timeout_ms":timeout_ms}})
+}
+/// Waits for a capture of `order`.
+fn seen(id: &str, order: &str, timeout_ms: u64) -> Value {
+    json!({"id":id,"wait_for":{"event":"payment.captured","timeout_ms":timeout_ms,"filter":{"order_id":order}}})
+}
+fn captures(id: &str, n: u64) -> Value {
+    json!({"id":id,"assert":{"source":"resource:payment","query":"captures","operator":"count_equals","expected":n}})
+}
+fn fault_on(link: &str) -> Value {
+    json!({"id":"fault","inject_fault":{"id":"lost_reply","resource":link,"effect":"drop_response"}})
+}
+fn step<'r>(rep: &'r Report, id: &str) -> &'r Value {
+    rep.steps.iter().find(|s| s["id"] == id).unwrap()
+}
+fn seq(events: &[Value], kind: &str, step: &str) -> i64 {
+    let e = events
+        .iter()
+        .find(|e| e["type"] == kind && e["causation_id"] == step);
+    e.unwrap()["sequence"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn branches_run_together_and_name_their_actors() {
+    // Each branch waits for the other's capture, so either serial order times out.
+    let (_tmp, rep, events) = run_tills(json!([
+        block("wait_all", json!([
+            {"id":"a","steps":[seen("a_waits","ORD-B",2000), pay("a_pays","till_a","ORD-A","ok")]},
+            {"id":"b","steps":[pay("b_pays","till_b","ORD-B","ok"), seen("b_waits","ORD-A",2000)]}
+        ])),
+        captures("both", 2)
+    ]))
+    .await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(step(&rep, "a_waits")["branch"], "a");
+    assert_eq!(
+        step(&rep, "block")["branches"],
+        json!({"a":"PASS","b":"PASS"})
+    );
+    for e in &events {
+        let actor = &e["actor_id"];
+        match e["type"].as_str().unwrap() {
+            "action.accepted" | "action.completed" => assert_eq!(actor, &e["provenance"]["source"]),
+            "run.started" | "payment.captured" | "barrier.released" => assert!(actor.is_null()),
+            _ => (),
+        }
+    }
+    // A sole actor still names every event.
+    let (tmp, _tx, r) = setup(&package());
+    let rep = r.drive(&package().scenarios[CASE]).await.unwrap();
+    assert!(journal_of(&rep).iter().all(|e| e["actor_id"] == "cashier"));
+    drop(tmp);
+}
+
+#[tokio::test]
+async fn one_actor_runs_one_action_at_a_time() {
+    let (_tmp, rep, events) = run_tills(json!([
+        block(
+            "wait_all",
+            json!([
+                {"id":"a","steps":[pay("first","till_a","ORD-1","ok")]},
+                {"id":"b","steps":[pay("second","till_a","ORD-2","ok")]}
+            ])
+        ),
+        captures("both", 2)
+    ]))
+    .await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    let kinds: Vec<_> = (events.iter())
+        .filter(|e| e["actor_id"] == "till_a" && e["provenance"]["source"] == "till_a")
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    let pair = ["action.accepted", "action.completed"];
+    assert_eq!(kinds, [pair, pair].concat());
+}
+
+#[tokio::test]
+async fn barrier_holds_parties_until_the_last_arrives() {
+    let (_tmp, rep, events) = run_tills(json!([
+        block(
+            "wait_all",
+            json!([
+                {"id":"a","steps":[gate("a_at",2000), pay("a_after","till_a","ORD-1","ok")]},
+                {"id":"b","steps":[pay("b_before","till_b","ORD-2","ok"), gate("b_at",2000)]}
+            ])
+        ),
+        captures("both", 2)
+    ]))
+    .await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    let released = events
+        .iter()
+        .find(|e| e["type"] == "barrier.released")
+        .unwrap();
+    assert_eq!(released["payload"], json!({"name":"met","parties":2}));
+    let released = released["sequence"].as_i64().unwrap();
+    assert!(seq(&events, "step.started", "a_at") < seq(&events, "step.completed", "b_before"));
+    assert!(seq(&events, "step.completed", "b_before") < released);
+    assert!(released < seq(&events, "step.started", "a_after"));
+}
+
+#[tokio::test]
+async fn a_halted_branch_breaks_barriers_and_keeps_the_blame() {
+    // Till A's reply is lost, so its `ok` expectation fails before it reaches the barrier.
+    let (_tmp, rep, events) = run_tills(json!([
+        fault_on("link_a"),
+        block(
+            "wait_all",
+            json!([
+                {"id":"b","steps":[gate("b_at",5000)]},
+                {"id":"a","steps":[pay("a_pays","till_a","ORD-1","ok"), gate("a_at",5000)]}
+            ])
+        )
+    ]))
+    .await;
+    assert_eq!(rep.status, Status::Fail);
+    assert_eq!(
+        step(&rep, "block")["branches"],
+        json!({"a":"FAIL","b":"CANCELLED"})
+    );
+    assert_eq!(step(&rep, "b_at")["status"], "CANCELLED");
+    assert!(step(&rep, "b_at")["duration_us"].as_u64().unwrap() < 1_000_000);
+    let broken = events
+        .iter()
+        .find(|e| e["type"] == "barrier.broken")
+        .unwrap();
+    assert_eq!(broken["payload"], json!({"name":"met","branch":"a"}));
+    assert!(rep.faults.last().unwrap()["automatic"] == true);
+}
+
+#[tokio::test]
+async fn wait_all_runs_every_branch_and_blames_the_first_to_stop() {
+    let (_tmp, rep, _) = run_tills(json!([block(
+        "wait_all",
+        json!([
+            {"id":"slow","steps":[seen("never","ORD-0",300)]},
+            {"id":"b","steps":[pay("b_pays","till_b","ORD-1","outcome_unknown")]}
+        ])
+    )]))
+    .await;
+    assert_eq!(rep.status, Status::Fail);
+    assert_eq!(
+        step(&rep, "block")["branches"],
+        json!({"b":"FAIL","slow":"TIMEOUT"})
+    );
+}
+
+#[tokio::test]
+async fn fail_fast_cancels_running_branches_and_restores_their_fault() {
+    let (_tmp, rep, events) = run_tills(json!([block(
+        "fail_fast",
+        json!([
+            {"id":"slow","steps":[fault_on("link_a"), seen("never","ORD-0",5000)]},
+            {"id":"b","steps":[pay("b_pays","till_b","ORD-1","outcome_unknown")]}
+        ])
+    )]))
+    .await;
+    assert_eq!(rep.status, Status::Fail);
+    assert!(rep.duration_ms < 4000);
+    assert_eq!(
+        step(&rep, "block")["branches"],
+        json!({"b":"FAIL","slow":"CANCELLED"})
+    );
+    assert_eq!(step(&rep, "never")["status"], "CANCELLED");
+    assert_eq!(step(&rep, "never")["branch"], "slow");
+    assert_eq!(
+        seq(&events, "step.completed", "never"),
+        seq(&events, "step.completed", "block") - 1
+    );
+    let restored = rep.faults.last().unwrap();
+    assert_eq!(
+        (&restored["automatic"], &restored["verified"]),
+        (&json!(true), &json!(true))
+    );
+}
+
+#[tokio::test]
+async fn failed_assertions_mark_branches_without_stopping_them() {
+    let (_tmp, rep, _) = run_tills(json!([
+        block(
+            "wait_all",
+            json!([
+                {"id":"a","steps":[captures("too_early", 5), pay("a_pays","till_a","ORD-1","ok")]},
+                {"id":"b","steps":[pay("b_pays","till_b","ORD-2","ok")]}
+            ])
+        ),
+        captures("after", 2)
+    ]))
+    .await;
+    assert_eq!(rep.status, Status::Fail);
+    assert_eq!(step(&rep, "a_pays")["status"], "PASS");
+    assert_eq!(step(&rep, "after")["status"], "PASS");
+    assert_eq!(step(&rep, "block")["status"], "FAIL");
+    assert_eq!(
+        step(&rep, "block")["branches"],
+        json!({"a":"FAIL","b":"PASS"})
+    );
+}
+
+#[tokio::test]
+async fn waits_after_a_block_skip_what_branches_matched() {
+    let (_tmp, rep, _) = run_tills(json!([
+        block("wait_all", json!([
+            {"id":"a","steps":[pay("a_pays","till_a","ORD-1","ok"), seen("a_sees","ORD-1",2000)]},
+            {"id":"b","steps":[pay("b_pays","till_b","ORD-2","ok")]}
+        ])),
+        seen("stale","ORD-1",300)
+    ]))
+    .await;
+    assert_eq!(rep.status, Status::Timeout);
+    assert_eq!(step(&rep, "a_sees")["status"], "PASS");
+}
+
+#[tokio::test]
+async fn cancellation_stops_every_branch() {
+    let (tmp, p) = tills(json!([block(
+        "wait_all",
+        json!([
+            {"id":"a","steps":[seen("a_waits","ORD-0",5000)]},
+            {"id":"b","steps":[seen("b_waits","ORD-0",5000)]}
+        ])
+    )]));
+    let (tx, rx) = watch::channel(false);
+    let trigger = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tx.send(true).unwrap();
+    };
+    let (rep, ()) = tokio::join!(run(&p, CASE, tmp.path(), rx), trigger);
+    let rep = rep.unwrap();
+    assert_eq!(rep.status, Status::Cancelled);
+    assert!(rep.duration_ms < 2000);
+    assert_eq!(step(&rep, "a_waits")["status"], "CANCELLED");
+    assert_eq!(step(&rep, "b_waits")["status"], "CANCELLED");
+}

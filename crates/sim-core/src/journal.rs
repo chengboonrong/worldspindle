@@ -4,8 +4,10 @@ use serde_json::{Value, json};
 use sim_spec::{ActorId, CommandId, EventId, Filter, RunId, WorldId};
 use std::{
     path::Path,
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Notify;
 
 pub(crate) fn wall_ns() -> u64 {
     SystemTime::now()
@@ -13,18 +15,25 @@ pub(crate) fn wall_ns() -> u64 {
         .unwrap_or_default()
         .as_nanos() as u64
 }
+/// The step and actor an engine event belongs to.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Cause<'a> {
+    pub step: Option<&'a CommandId>,
+    pub actor: Option<&'a ActorId>,
+}
 pub(crate) struct Journal {
     db: Connection,
     pub run: RunId,
     world: WorldId,
-    actor: ActorId,
+    /// Named by events without their own actor: the sole actor, else none.
+    actor: Option<ActorId>,
     pub start: Instant,
     seq: i64,
-    pub step: Option<CommandId>,
-    pub cursor: i64,
+    /// Wakes every waiter after each append.
+    pub news: Arc<Notify>,
 }
 impl Journal {
-    pub fn new(path: &Path, run: RunId, world: WorldId, actor: ActorId) -> Result<Self> {
+    pub fn new(path: &Path, run: RunId, world: WorldId, actor: Option<ActorId>) -> Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch("PRAGMA synchronous=FULL;
         CREATE TABLE events(sequence INTEGER PRIMARY KEY, event TEXT NOT NULL CHECK(json_valid(event)));
@@ -37,13 +46,17 @@ impl Journal {
             actor,
             start: Instant::now(),
             seq: 0,
-            step: None,
-            cursor: 0,
+            news: Arc::default(),
         })
     }
-    pub fn append(&mut self, kind: &str, origin: &str, payload: Value) -> Result<()> {
-        let step = self.step.clone();
-        self.write(kind, origin, "synthetic", wall_ns(), step, payload)
+    pub fn append(
+        &mut self,
+        cause: Cause<'_>,
+        kind: &str,
+        origin: &str,
+        payload: Value,
+    ) -> Result<()> {
+        self.write(kind, origin, "synthetic", wall_ns(), cause, payload)
     }
     /// A protocol event keeps the time its server stamped and names no causing step.
     pub fn record(&mut self, e: Event) -> Result<()> {
@@ -52,7 +65,7 @@ impl Journal {
             &e.origin,
             "protocol",
             e.occurred_at,
-            None,
+            Cause::default(),
             e.payload,
         )
     }
@@ -62,16 +75,17 @@ impl Journal {
         origin: &str,
         fidelity: &str,
         occurred_at: u64,
-        causation: Option<CommandId>,
+        cause: Cause<'_>,
         payload: Value,
     ) -> Result<()> {
         let seq = self.seq + 1;
+        let actor = cause.actor.or(self.actor.as_ref());
         let event = json!({
             "schema_version":"0.1.0","event_id":EventId(format!("{}-{seq}",self.run)),
-            "run_id":self.run,"world_id":self.world,"sequence":seq,"actor_id":self.actor,
+            "run_id":self.run,"world_id":self.world,"sequence":seq,"actor_id":actor,
             "type":kind,"occurred_at":occurred_at,"observed_at":wall_ns(),
             "monotonic_offset_ns":self.start.elapsed().as_nanos() as u64,
-            "correlation_id":self.run,"causation_id":causation,
+            "correlation_id":self.run,"causation_id":cause.step,
             "provenance":{"source":origin,"fidelity":fidelity},"payload":payload
         });
         self.db.execute(
@@ -79,6 +93,7 @@ impl Journal {
             params![seq, event.to_string()],
         )?;
         self.seq = seq;
+        self.news.notify_waiters();
         tracing::debug!(seq, kind, "appended event");
         Ok(())
     }
@@ -90,14 +105,14 @@ impl Journal {
             .map(|s| Ok(serde_json::from_str(&s?)?))
             .collect()
     }
-    pub fn consume(&mut self, kind: &str, filter: &Filter) -> Result<bool> {
-        for row in self.rows(self.cursor)? {
-            if row["type"] == kind && matches(&row, filter) {
-                self.cursor = row["sequence"].as_i64().expect("stored sequence");
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    /// The sequence of the first matching event after `cursor`.
+    // ponytail: every wake rescans the rows after the cursor; filter on type in SQL if busy worlds slow waits.
+    pub fn consume(&self, cursor: i64, kind: &str, filter: &Filter) -> Result<Option<i64>> {
+        Ok(self
+            .rows(cursor)?
+            .iter()
+            .find(|row| row["type"] == kind && matches(row, filter))
+            .map(|row| row["sequence"].as_i64().expect("stored sequence")))
     }
     pub fn export(self, path: &Path) -> Result<()> {
         use std::io::Write;

@@ -1,14 +1,25 @@
 use crate::{
     Error, Report, Result, Status,
     adapters::*,
-    journal::{self, Journal},
+    journal::{self, Cause, Journal},
     protocol,
 };
 use serde_json::{Value, json};
 use sim_spec::*;
-use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    convert::Infallible,
+    fs,
+    future::poll_fn,
+    path::Path,
+    pin::Pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 use tokio::{
-    sync::watch,
+    sync::{Mutex, Notify, watch},
     time::{Instant, sleep_until},
 };
 
@@ -17,8 +28,8 @@ struct Runner {
     journal: Journal,
     report: Report,
     active: Option<(String, ResourceId)>,
-    action_outcome: Option<Outcome>,
     cancel: watch::Receiver<bool>,
+    queues: BTreeMap<ActorId, Mutex<()>>,
 }
 
 pub async fn run(
@@ -48,12 +59,13 @@ impl Runner {
         fs::create_dir_all(out)?;
         fs::create_dir(&dir)?;
         let world_id = world.metadata.id.clone();
-        let actor = world.actors.keys().next().expect("validated actor").clone();
+        // A sole actor names every event, as in single-actor runs.
+        let actor = (world.actors.keys().next()).filter(|_| world.actors.len() == 1);
         let journal = Journal::new(
             &dir.join("events.sqlite"),
             run_id.clone(),
             world_id.clone(),
-            actor,
+            actor.cloned(),
         )?;
         let adapters: BTreeMap<_, _> = registry
             .devices
@@ -98,17 +110,32 @@ impl Runner {
             journal,
             report,
             active: None,
-            action_outcome: None,
             cancel,
+            queues: (world.actors.keys())
+                .map(|a| (a.clone(), Mutex::new(())))
+                .collect(),
         })
     }
 
     async fn drive(mut self, scenario: &Scenario) -> Result<Report> {
-        match self.schedule(scenario).await {
+        let queues = std::mem::take(&mut self.queues);
+        let run = RefCell::new(self);
+        let result = {
+            let news = run.borrow().journal.news.clone();
+            let ctx = Ctx {
+                run: &run,
+                news,
+                queues,
+            };
+            ctx.schedule(scenario).await
+        };
+        run.into_inner().finish(result).await
+    }
+    async fn finish(mut self, result: Result<Status>) -> Result<Report> {
+        match result {
             Ok(s) => self.report.status = s,
             Err(e) => self.error(e),
         }
-        self.journal.step = None;
         // Stop every server, dependents first, before draining and taking evidence, so
         // no job or event lands after the snapshot. A server that already failed is kept
         // for its cleanup record.
@@ -130,7 +157,7 @@ impl Runner {
             self.error(e)
         }
         if let Some((handle, _)) = self.active.clone()
-            && let Err(e) = self.restore(&handle, true)
+            && let Err(e) = self.restore(Cause::default(), &handle, true)
         {
             self.error(e)
         }
@@ -147,13 +174,15 @@ impl Runner {
                 self.error(e)
             }
             self.report.cleanup.push(record.clone());
-            if let Err(e) = self.journal.append("cleanup.completed", "engine", record) {
+            if let Err(e) =
+                (self.journal).append(Cause::default(), "cleanup.completed", "engine", record)
+            {
                 self.error(e)
             }
         }
         self.report.duration_ms = self.journal.start.elapsed().as_millis() as u64;
         let summary = json!({"status":self.report.status,"errors":self.report.errors});
-        if let Err(e) = self.journal.append("run.finished", "engine", summary) {
+        if let Err(e) = (self.journal).append(Cause::default(), "run.finished", "engine", summary) {
             self.error(e)
         }
         let dir = &self.report.directory;
@@ -205,9 +234,14 @@ impl Runner {
         Ok(())
     }
 
-    async fn schedule(&mut self, scenario: &Scenario) -> Result<Status> {
-        self.journal
-            .append("run.started", "engine", json!({"scenario":scenario.id}))?;
+    /// Journals the start and leases every device in dependency order.
+    fn provision(&mut self, scenario: &Scenario) -> Result<Status> {
+        self.journal.append(
+            Cause::default(),
+            "run.started",
+            "engine",
+            json!({"scenario":scenario.id}),
+        )?;
         for id in &self.registry.order {
             if *self.cancel.borrow() {
                 return Ok(Status::Cancelled);
@@ -219,6 +253,7 @@ impl Runner {
                 .expect("registered adapter");
             if let Err(e) = adapter.provision() {
                 self.journal.append(
+                    Cause::default(),
                     "provision.failed",
                     "engine",
                     json!({"id":id,"error":e.to_string()}),
@@ -230,124 +265,11 @@ impl Runner {
             if let Some(addr) = adapter.endpoint() {
                 record["endpoint"] = json!(addr);
             }
-            self.journal
-                .append("provision.completed", "engine", record)?;
+            (self.journal).append(Cause::default(), "provision.completed", "engine", record)?;
         }
-        let mut verdict = Status::Pass;
-        for step in &scenario.steps {
-            tokio::task::yield_now().await;
-            if *self.cancel.borrow() {
-                return Ok(Status::Cancelled);
-            }
-            self.drain()?;
-            self.journal.step = Some(step.id.clone());
-            self.journal
-                .append("step.started", "engine", json!({"id":step.id}))?;
-            self.action_outcome = None;
-            let start = Instant::now();
-            let timeout = match &step.primitive {
-                Primitive::WaitFor(w) => w.timeout_ms,
-                Primitive::Action(a) => a.timeout_ms,
-                _ => 2000,
-            };
-            let deadline = start + Duration::from_millis(timeout);
-            let mut cancel = self.cancel.clone();
-            let result = tokio::select! {
-                biased;
-                Ok(()) = cancelled(&mut cancel)=>Ok(Status::Cancelled),
-                _=sleep_until(deadline)=>Ok(Status::Timeout),
-                res=self.execute(step)=>res,
-            };
-            let mut status = match result {
-                Ok(s) => s,
-                Err(e) => {
-                    self.report.errors.push(format!("{}: {e}", step.id));
-                    Status::Error
-                }
-            };
-            if *self.cancel.borrow() {
-                status = Status::Cancelled
-            } else if matches!(status, Status::Pass | Status::Fail) && Instant::now() >= deadline {
-                status = Status::Timeout
-            }
-            if status == Status::Timeout
-                && let Primitive::Action(a) = &step.primitive
-            {
-                self.journal.append(
-                    "action.deadline",
-                    "engine",
-                    json!({"outcome":Outcome::Timeout}),
-                )?;
-                self.action_outcome = Some(Outcome::Timeout);
-                if a.expect_outcome.allows(Outcome::Timeout) {
-                    status = Status::Pass
-                }
-            }
-            let mut rec = json!({
-                "id":step.id, "status":status, "duration_us":start.elapsed().as_micros() as u64
-            });
-            if let Primitive::Action(a) = &step.primitive {
-                rec["operation"] = json!(a.operation);
-                rec["expected"] = json!(a.expect_outcome);
-                rec["outcome"] = json!(self.action_outcome);
-                if status == Status::Error
-                    && let Some(outcome) = self.action_outcome
-                {
-                    self.report.errors.push(format!(
-                        "{}: unexpected {outcome:?} from {:?}",
-                        step.id, a.operation
-                    ));
-                }
-            }
-            self.report.steps.push(rec.clone());
-            self.journal.append("step.completed", "engine", rec)?;
-            match status {
-                Status::Pass => (),
-                Status::Fail if matches!(step.primitive, Primitive::Assert(_)) => {
-                    verdict = Status::Fail
-                }
-                _ => return Ok(status),
-            }
-        }
-        if verdict == Status::Pass && self.report.assertions.is_empty() {
-            return Ok(Status::Inconclusive);
-        }
-        Ok(verdict)
+        Ok(Status::Pass)
     }
-    async fn execute(&mut self, step: &Step) -> Result<Status> {
-        match &step.primitive {
-            Primitive::Action(a) => self.action(a).await,
-            Primitive::InjectFault(f) => {
-                self.registry.execute(&f.resource.0, Request::Inject(f))?;
-                self.active = Some((f.id.clone(), f.resource.clone()));
-                let record = json!({"id":f.id,"resource":f.resource,"state":"activated","effect":f.effect,"count":f.params.count});
-                self.report.faults.push(record.clone());
-                self.journal
-                    .append("fault.activated", &f.resource.0, record)?;
-                Ok(Status::Pass)
-            }
-            Primitive::Restore(r) => self.restore(&r.fault, false),
-            Primitive::WaitFor(w) => loop {
-                self.drain()?;
-                if self.journal.consume(&w.event, &w.filter)? {
-                    self.journal.append(
-                        "wait.matched",
-                        "engine",
-                        json!({"sequence":self.journal.cursor,"event":w.event}),
-                    )?;
-                    return Ok(Status::Pass);
-                }
-                // Protocol servers emit concurrently. Without them only cancellation
-                // or the step deadline can wake this single-actor scheduler.
-                let Some(event) = self.registry.events.recv().await else {
-                    return std::future::pending().await;
-                };
-                self.journal.record(event)?;
-            },
-            Primitive::Assert(a) => self.assertion(&step.id, a),
-        }
-    }
-    fn restore(&mut self, handle: &str, automatic: bool) -> Result<Status> {
+    fn restore(&mut self, cause: Cause<'_>, handle: &str, automatic: bool) -> Result<Status> {
         let (_, resource) = self.active.as_ref().ok_or(AdapterError::Fault)?;
         self.registry
             .execute(&resource.0, Request::Restore(handle))?;
@@ -356,54 +278,15 @@ impl Runner {
             .is_some_and(|s| s.active.is_none());
         let record = json!({"id":handle,"resource":resource,"state":"restored","verified":verified,"automatic":automatic});
         self.report.faults.push(record.clone());
-        self.journal.append("fault.restored", &resource.0, record)?;
+        self.journal
+            .append(cause, "fault.restored", &resource.0, record)?;
         if !verified {
             return Err(AdapterError::Fault.into());
         }
         self.active = None;
         Ok(Status::Pass)
     }
-    async fn action(&mut self, a: &Action) -> Result<Status> {
-        let Reply::Forward(target) = self.registry.execute(&a.actor.0, Request::Action(a))? else {
-            return Err(AdapterError::Unsupported.into());
-        };
-        self.journal.append(
-            "action.accepted",
-            &a.actor.0,
-            json!({"operation":a.operation,"resource":target}),
-        )?;
-        let outcome = if let Some(addr) = self.registry.endpoint(&target.0) {
-            // The resource reports its own side of the exchange as protocol events.
-            let outcome = protocol::call(addr, a).await;
-            self.drain()?;
-            outcome
-        } else {
-            let Reply::Completed(outcome, event, payload) =
-                self.registry.execute(&target.0, Request::Action(a))?
-            else {
-                return Err(AdapterError::Unsupported.into());
-            };
-            self.journal.append(event, &target.0, payload)?;
-            outcome
-        };
-        self.action_outcome = Some(outcome);
-        self.journal.append(
-            "action.completed",
-            &a.actor.0,
-            json!({"operation":a.operation,"outcome":outcome,"expected":a.expect_outcome}),
-        )?;
-        Ok(match outcome {
-            Outcome::Unsupported => Status::Unsupported,
-            Outcome::Cancelled => Status::Cancelled,
-            Outcome::PermissionDenied | Outcome::RuntimeUnavailable => Status::Error,
-            _ if a.expect_outcome.allows(outcome) => Status::Pass,
-            Outcome::Timeout => Status::Timeout,
-            Outcome::Error => Status::Error,
-            _ => Status::Fail,
-        })
-    }
-
-    fn assertion(&mut self, id: &CommandId, a: &Assertion) -> Result<Status> {
+    fn assertion(&mut self, cause: Cause<'_>, id: &CommandId, a: &Assertion) -> Result<Status> {
         let mut rows = if let Some(key) = a.source.strip_prefix("resource:") {
             let snap = self
                 .registry
@@ -442,8 +325,455 @@ impl Runner {
         };
         let rec = json!({"id":id,"assertion":a,"actual":actual,"matches":rows.len(),"status":status,"provenance":a.source});
         self.report.assertions.push(rec.clone());
-        self.journal.append("assertion.evaluated", "engine", rec)?;
+        self.journal
+            .append(cause, "assertion.evaluated", "engine", rec)?;
         Ok(status)
+    }
+}
+
+/// What concurrent branches share. No borrow of `run` lives across an await.
+struct Ctx<'a> {
+    run: &'a RefCell<Runner>,
+    /// Notified on every journal append.
+    news: Arc<Notify>,
+    /// One action at a time per actor, in arrival order.
+    queues: BTreeMap<ActorId, Mutex<()>>,
+}
+
+/// The scenario's steps, or one parallel branch.
+struct Lane<'s> {
+    branch: Option<&'s str>,
+    /// Waits match only events after this sequence.
+    cursor: Cell<i64>,
+    gates: Option<&'s RefCell<BTreeMap<&'s str, Gate>>>,
+    /// The running step, recorded as cancelled if fail_fast drops the branch.
+    current: Cell<Option<(&'s Step, Instant)>>,
+}
+#[derive(Default)]
+struct Gate {
+    parties: usize,
+    arrived: usize,
+    broken: bool,
+}
+type Run<'f> = Pin<Box<dyn Future<Output = Result<(Status, bool)>> + 'f>>;
+
+impl Ctx<'_> {
+    async fn schedule(&self, scenario: &Scenario) -> Result<Status> {
+        let status = self.run.borrow_mut().provision(scenario)?;
+        if status != Status::Pass {
+            return Ok(status);
+        }
+        let top = Lane {
+            branch: None,
+            cursor: Cell::new(0),
+            gates: None,
+            current: Cell::new(None),
+        };
+        let (status, halted) = tokio::select! {
+            biased;
+            r = pump(self.run) => match r? {},
+            r = self.lane(&top, &scenario.steps) => r?,
+        };
+        if !halted && status == Status::Pass && self.run.borrow().report.assertions.is_empty() {
+            return Ok(Status::Inconclusive);
+        }
+        Ok(status)
+    }
+
+    /// Runs steps in order. Returns the lane's status and whether it stopped early.
+    /// A failed assertion marks the lane failed without stopping it.
+    async fn lane<'s>(&self, lane: &Lane<'s>, steps: &'s [Step]) -> Result<(Status, bool)> {
+        let mut verdict = Status::Pass;
+        for step in steps {
+            match self.step(lane, step).await? {
+                (status, true) => return Ok((status, true)),
+                (Status::Fail, false) => verdict = Status::Fail,
+                _ => (),
+            }
+        }
+        Ok((verdict, false))
+    }
+
+    async fn step<'s>(&self, lane: &Lane<'s>, step: &'s Step) -> Result<(Status, bool)> {
+        tokio::task::yield_now().await;
+        let mut cancel = self.run.borrow().cancel.clone();
+        if *cancel.borrow() {
+            return Ok((Status::Cancelled, true));
+        }
+        let cause = cause(step);
+        {
+            let mut run = self.run.borrow_mut();
+            run.drain()?;
+            let mut started = json!({"id":step.id});
+            if let Some(b) = lane.branch {
+                started["branch"] = json!(b);
+            }
+            run.journal
+                .append(cause, "step.started", "engine", started)?;
+        }
+        let start = Instant::now();
+        lane.current.set(Some((step, start)));
+        if let Primitive::Parallel(p) = &step.primitive {
+            let (status, halted, branches) = self.parallel(lane, p).await?;
+            let block = json!({"on_failure":p.on_failure,"branches":branches});
+            self.complete(lane, step, status, start, None, Some(block))?;
+            return Ok((status, halted));
+        }
+        let outcome = Cell::new(None);
+        let timeout = match &step.primitive {
+            Primitive::WaitFor(w) => w.timeout_ms,
+            Primitive::Action(a) => a.timeout_ms,
+            Primitive::Barrier(b) => b.timeout_ms,
+            _ => 2000,
+        };
+        let deadline = start + Duration::from_millis(timeout);
+        let result = tokio::select! {
+            biased;
+            Ok(()) = cancelled(&mut cancel)=>Ok(Status::Cancelled),
+            _=sleep_until(deadline)=>Ok(Status::Timeout),
+            res=self.execute(lane, step, cause, &outcome)=>res,
+        };
+        let mut status = match result {
+            Ok(s) => s,
+            Err(e) => {
+                let mut run = self.run.borrow_mut();
+                run.report.errors.push(format!("{}: {e}", step.id));
+                Status::Error
+            }
+        };
+        if *cancel.borrow() {
+            status = Status::Cancelled
+        } else if matches!(status, Status::Pass | Status::Fail) && Instant::now() >= deadline {
+            status = Status::Timeout
+        }
+        if status == Status::Timeout
+            && let Primitive::Action(a) = &step.primitive
+        {
+            self.run.borrow_mut().journal.append(
+                cause,
+                "action.deadline",
+                "engine",
+                json!({"outcome":Outcome::Timeout}),
+            )?;
+            outcome.set(Some(Outcome::Timeout));
+            if a.expect_outcome.allows(Outcome::Timeout) {
+                status = Status::Pass
+            }
+        }
+        self.complete(lane, step, status, start, outcome.get(), None)?;
+        let halted = match &step.primitive {
+            Primitive::Assert(_) => !matches!(status, Status::Pass | Status::Fail),
+            _ => status != Status::Pass,
+        };
+        Ok((status, halted))
+    }
+
+    /// Reports and journals a finished step.
+    fn complete(
+        &self,
+        lane: &Lane<'_>,
+        step: &Step,
+        status: Status,
+        start: Instant,
+        outcome: Option<Outcome>,
+        block: Option<Value>,
+    ) -> Result<()> {
+        let mut rec = json!({
+            "id":step.id, "status":status, "duration_us":start.elapsed().as_micros() as u64
+        });
+        if let Some(b) = lane.branch {
+            rec["branch"] = json!(b);
+        }
+        let mut run = self.run.borrow_mut();
+        if let Primitive::Action(a) = &step.primitive {
+            rec["operation"] = json!(a.operation);
+            rec["expected"] = json!(a.expect_outcome);
+            rec["outcome"] = json!(outcome);
+            if status == Status::Error
+                && let Some(outcome) = outcome
+            {
+                run.report.errors.push(format!(
+                    "{}: unexpected {outcome:?} from {:?}",
+                    step.id, a.operation
+                ));
+            }
+        }
+        if let Some(Value::Object(block)) = block {
+            rec.as_object_mut().expect("record object").extend(block);
+        }
+        run.report.steps.push(rec.clone());
+        run.journal
+            .append(cause(step), "step.completed", "engine", rec)?;
+        lane.current.set(None);
+        Ok(())
+    }
+
+    /// Runs every branch at once and polls each on every wakeup (at most eight).
+    /// The block takes the status of the first branch to stop early.
+    async fn parallel<'s>(
+        &self,
+        lane: &Lane<'s>,
+        p: &'s Parallel,
+    ) -> Result<(Status, bool, BTreeMap<&'s str, Status>)> {
+        let mut gates: BTreeMap<&str, Gate> = BTreeMap::new();
+        for step in p.branches.iter().flat_map(|b| &b.steps) {
+            if let Primitive::Barrier(b) = &step.primitive {
+                gates.entry(b.name.as_str()).or_default().parties += 1;
+            }
+        }
+        let gates = RefCell::new(gates);
+        let lanes: Vec<Lane> = (p.branches.iter())
+            .map(|b| Lane {
+                branch: Some(&b.id),
+                cursor: Cell::new(lane.cursor.get()),
+                gates: Some(&gates),
+                current: Cell::new(None),
+            })
+            .collect();
+        let mut running: Vec<Option<Run>> = (lanes.iter().zip(&p.branches))
+            .map(|(l, b)| Some(self.branch(l, b)))
+            .collect();
+        let mut ends = vec![None; lanes.len()];
+        let mut first = None;
+        poll_fn(|cx| {
+            for (i, slot) in running.iter_mut().enumerate() {
+                let Some(branch) = slot else { continue };
+                let Poll::Ready(end) = branch.as_mut().poll(cx) else {
+                    continue;
+                };
+                *slot = None;
+                let (status, halted) = match end {
+                    Ok(end) => end,
+                    Err(e) => return Poll::Ready(Err(e)),
+                };
+                ends[i] = Some(status);
+                if halted && first.is_none() {
+                    first = Some(status);
+                    if p.on_failure == OnFailure::FailFast {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            if running.iter().all(Option::is_none) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await?;
+        drop(running);
+        for (l, end) in lanes.iter().zip(&ends) {
+            if end.is_none()
+                && let Some((step, start)) = l.current.get()
+            {
+                self.complete(l, step, Status::Cancelled, start, None, None)?;
+            }
+        }
+        // Later waits see only events after everything the branches matched.
+        lane.cursor.set(
+            lanes
+                .iter()
+                .map(|l| l.cursor.get())
+                .fold(lane.cursor.get(), i64::max),
+        );
+        let branches = (p.branches.iter().zip(&ends))
+            .map(|(b, end)| (b.id.as_str(), end.unwrap_or(Status::Cancelled)))
+            .collect();
+        Ok(match first {
+            Some(status) => (status, true, branches),
+            None if ends.contains(&Some(Status::Fail)) => (Status::Fail, false, branches),
+            None => (Status::Pass, false, branches),
+        })
+    }
+
+    /// A stopped branch breaks its unreleased barriers so peers stop waiting for it.
+    fn branch<'f, 's: 'f>(&'f self, lane: &'f Lane<'s>, b: &'s Branch) -> Run<'f> {
+        Box::pin(async move {
+            let end = self.lane(lane, &b.steps).await?;
+            if let (true, Some(gates)) = (end.1, lane.gates) {
+                for step in &b.steps {
+                    let Primitive::Barrier(x) = &step.primitive else {
+                        continue;
+                    };
+                    let broke = {
+                        let mut gates = gates.borrow_mut();
+                        let gate = gates.get_mut(x.name.as_str()).expect("counted barrier");
+                        let broke = !gate.broken && gate.arrived < gate.parties;
+                        gate.broken |= broke;
+                        broke
+                    };
+                    if broke {
+                        self.run.borrow_mut().journal.append(
+                            Cause::default(),
+                            "barrier.broken",
+                            "engine",
+                            json!({"name":x.name,"branch":b.id}),
+                        )?;
+                    }
+                }
+            }
+            Ok(end)
+        })
+    }
+
+    async fn execute(
+        &self,
+        lane: &Lane<'_>,
+        step: &Step,
+        cause: Cause<'_>,
+        outcome: &Cell<Option<Outcome>>,
+    ) -> Result<Status> {
+        match &step.primitive {
+            Primitive::Action(a) => self.action(a, cause, outcome).await,
+            Primitive::InjectFault(f) => {
+                let mut run = self.run.borrow_mut();
+                run.registry.execute(&f.resource.0, Request::Inject(f))?;
+                run.active = Some((f.id.clone(), f.resource.clone()));
+                let record = json!({"id":f.id,"resource":f.resource,"state":"activated","effect":f.effect,"count":f.params.count});
+                run.report.faults.push(record.clone());
+                run.journal
+                    .append(cause, "fault.activated", &f.resource.0, record)?;
+                Ok(Status::Pass)
+            }
+            Primitive::Restore(r) => self.run.borrow_mut().restore(cause, &r.fault, false),
+            // Waiters register before checking, so no append slips between.
+            Primitive::WaitFor(w) => loop {
+                let news = self.news.notified();
+                {
+                    let mut run = self.run.borrow_mut();
+                    run.drain()?;
+                    if let Some(seq) =
+                        run.journal
+                            .consume(lane.cursor.get(), &w.event, &w.filter)?
+                    {
+                        lane.cursor.set(seq);
+                        run.journal.append(
+                            cause,
+                            "wait.matched",
+                            "engine",
+                            json!({"sequence":seq,"event":w.event}),
+                        )?;
+                        return Ok(Status::Pass);
+                    }
+                }
+                news.await;
+            },
+            Primitive::Assert(a) => self.run.borrow_mut().assertion(cause, &step.id, a),
+            Primitive::Barrier(b) => {
+                let gates = lane.gates.expect("barriers belong to branches");
+                let released = {
+                    let mut gates = gates.borrow_mut();
+                    let gate = gates.get_mut(b.name.as_str()).expect("counted barrier");
+                    if gate.broken {
+                        return Ok(Status::Cancelled);
+                    }
+                    gate.arrived += 1;
+                    (gate.arrived == gate.parties).then_some(gate.parties)
+                };
+                if let Some(parties) = released {
+                    self.run.borrow_mut().journal.append(
+                        cause,
+                        "barrier.released",
+                        "engine",
+                        json!({"name":b.name,"parties":parties}),
+                    )?;
+                }
+                loop {
+                    let news = self.news.notified();
+                    {
+                        let gates = gates.borrow();
+                        let gate = &gates[b.name.as_str()];
+                        if gate.arrived == gate.parties {
+                            return Ok(Status::Pass);
+                        }
+                        if gate.broken {
+                            return Ok(Status::Cancelled);
+                        }
+                    }
+                    news.await;
+                }
+            }
+            Primitive::Parallel(_) => unreachable!("step() runs parallel blocks"),
+        }
+    }
+    async fn action(
+        &self,
+        a: &Action,
+        cause: Cause<'_>,
+        outcome: &Cell<Option<Outcome>>,
+    ) -> Result<Status> {
+        let _turn = self.queues[&a.actor].lock().await;
+        let (target, addr) = {
+            let mut run = self.run.borrow_mut();
+            let Reply::Forward(target) = run.registry.execute(&a.actor.0, Request::Action(a))?
+            else {
+                return Err(AdapterError::Unsupported.into());
+            };
+            run.journal.append(
+                cause,
+                "action.accepted",
+                &a.actor.0,
+                json!({"operation":a.operation,"resource":target}),
+            )?;
+            let addr = run.registry.endpoint(&target.0);
+            (target, addr)
+        };
+        // The resource reports its own side of the exchange as protocol events.
+        let wire = match addr {
+            Some(addr) => Some(protocol::call(addr, a).await),
+            None => None,
+        };
+        let mut run = self.run.borrow_mut();
+        let result = match wire {
+            Some(result) => {
+                run.drain()?;
+                result
+            }
+            None => {
+                let Reply::Completed(result, event, payload) =
+                    run.registry.execute(&target.0, Request::Action(a))?
+                else {
+                    return Err(AdapterError::Unsupported.into());
+                };
+                run.journal.append(cause, event, &target.0, payload)?;
+                result
+            }
+        };
+        outcome.set(Some(result));
+        run.journal.append(
+            cause,
+            "action.completed",
+            &a.actor.0,
+            json!({"operation":a.operation,"outcome":result,"expected":a.expect_outcome}),
+        )?;
+        Ok(match result {
+            Outcome::Unsupported => Status::Unsupported,
+            Outcome::Cancelled => Status::Cancelled,
+            Outcome::PermissionDenied | Outcome::RuntimeUnavailable => Status::Error,
+            _ if a.expect_outcome.allows(result) => Status::Pass,
+            Outcome::Timeout => Status::Timeout,
+            Outcome::Error => Status::Error,
+            _ => Status::Fail,
+        })
+    }
+}
+
+/// Journals protocol events as servers emit them, so waits in any branch see them.
+async fn pump(run: &RefCell<Runner>) -> Result<Infallible> {
+    while let Some(event) = poll_fn(|cx| run.borrow_mut().registry.events.poll_recv(cx)).await {
+        run.borrow_mut().journal.record(event)?;
+    }
+    // Every sender is gone: the world has no protocol servers.
+    std::future::pending().await
+}
+
+fn cause(step: &Step) -> Cause<'_> {
+    Cause {
+        step: Some(&step.id),
+        actor: match &step.primitive {
+            Primitive::Action(a) => Some(&a.actor),
+            _ => None,
+        },
     }
 }
 

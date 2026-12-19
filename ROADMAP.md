@@ -11,3 +11,10 @@
 - **v1.0**: Stable SWS specification and compatibility guarantees.
 
 Advance only after milestone acceptance passes; no schedule committed.
+
+## Research (unscheduled)
+
+- **AWS Emulator as a cloud backend** ([aws/aws-emulator](https://github.com/aws/aws-emulator)): decide whether worlds may include emulated AWS services, such as an order queue or receipt storage behind the cashier, under the same evidence, fault and offline rules as other resources. The likely home is the v0.8 subprocess adapter SDK.
+  - Known on 18 December 2026 (v1.0.1312): CC0-1.0, with Apache-2.0 code under `vendor/`. It serves HTTPS on `127.0.0.1:9297` with a self-signed certificate. Telemetry to AWS is on by default and can be turned off by flag, environment variable, config file or the embedded API. Source and embedded builds are Linux-only, with Docker on macOS and Windows, and need about 100 GB of `target/`. Each release publishes per-service fidelity scores. The project accepts no pull requests.
+  - Open questions: subprocess, container or embedded mode; forcing telemetry off and proving no network egress; TLS trust for actors; per-run isolation, reset and state snapshots for independent observation; which services a restaurant world needs and their fidelity scores; whether a proxy in front of TLS can still scope faults to one link; pinning a release in `run.lock.json`; startup time and footprint on the reference host.
+  - Exit: an ADR that adopts, defers or rejects it. If adopted, a fixture world whose recovery scenario passes with telemetry off and no network access.

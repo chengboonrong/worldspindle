@@ -1,6 +1,22 @@
-# Worldspindle · v0.3 protocol lab preview
+# Worldspindle · v0.4 multi-actor preview
 
 The [Android diagnostics guide](docs/ANDROID.md) covers emulator discovery, screen and UI capture, PID-specific logcat and interactive scrcpy mirroring. Run `cargo run --locked -p sim-cli -- android devices` to check your local tools.
+
+## v0.4 preview · Parallel actors
+
+The [two-till world](examples/restaurant-tills/world.yaml) runs two synthetic cashiers at once against one HTTP payment sandbox and one TCP printer. Each till reaches the sandbox through its own fault proxy. See [ADR 0005](docs/adr/0005-parallel-scheduler.md).
+
+```sh
+cargo run --locked -p sim-cli -- run examples/restaurant-tills/world.yaml --scenario payment_recovery
+cargo run --locked -p sim-cli -- run examples/restaurant-tills/world.yaml --scenario payment_duplicate_negative
+```
+
+Both tills submit payment in one `parallel` block while till A's link drops the reply. Till B prints only after both tills reach the `payments_sent` barrier. After the block, till A retries and prints. The first scenario passes with two captures totalling 4250 and one receipt per order. The second retries with a new key and fails on purpose with a duplicate capture.
+
+- `on_failure` is required. `wait_all` lets every branch finish. `fail_fast` stops at the first branch that halts and records the other running steps as `CANCELLED`. The block takes the status of the first branch to halt.
+- An actor runs one action at a time. Branches that use the same actor queue in order.
+- A barrier releases when every branch that names it arrives. If one of them halts first, the barrier breaks and the waiting branches stop.
+- Events from an action step name the acting actor. With several actors, other events leave `actor_id` empty. Branch order across actors is real concurrency and is not fixed by the seed, so assert outcomes rather than interleavings.
 
 ## v0.3 preview · Local protocol lab
 
@@ -86,10 +102,10 @@ sqlite3 events.sqlite "SELECT sequence, json_extract(event,'$.type'), json_extra
 ## Supported SWS subset
 
 - [World schema](schemas/world.schema.json) and [scenario envelope](schemas/scenario.schema.json) target Draft 2020-12. All listed files validate before provisioning. Static whole-value references preserve integer, string and boolean types. Scalar aliases are checked for cycles. Step contents are decoded into strict Rust types after substitution.
-- One actor references exactly one sandbox and one printer. Resources are leaves, so the allowed graph is acyclic. Optional requirements are a list drawn from `submit_payment`, `print_receipt`, `capture_then_drop_response`, `captures` and `receipts`. Optional application, evidence and environment maps must be empty.
+- Each of up to eight actors references one payment sandbox, or a proxy to one, and one printer. Resources are leaves, so the allowed graph is acyclic. Optional requirements are a list drawn from `submit_payment`, `print_receipt`, `capture_then_drop_response`, `captures` and `receipts`. Optional application, evidence and environment maps must be empty.
 - The [recovery fixture](examples/restaurant/scenarios/payment_recovery.yaml) demonstrates every primitive. The payment key must be present for submit and absent for print. Use positive integer minor units. The printer formats two decimal places, emits ESC @, ASCII order and amount lines with LF, and GS V 0. The synthetic printer has no TCP endpoint, and there is no complete ESC/POS parser.
 - Actions default to expecting `ok`. A single outcome or a list can explicitly allow a dropped response or a sandbox error. Unexpected errors halt the run. A key with different payment data yields an error and leaves the original transaction intact. There is no implicit retry.
-- A wait searches SQLite strictly after the last matched sequence. A miss waits for cancellation or timeout because local adapters finish emitting events before the next step. Journal assertions read all preceding rows. Filters match all specified fields with exact types. Dotted paths and unqualified payload fields are supported.
+- A wait searches SQLite strictly after the last matched sequence. A miss waits for the next journal event, cancellation or timeout. Journal assertions read all preceding rows. Filters match all specified fields with exact types. Dotted paths and unqualified payload fields are supported.
 - For resource assertions, use `resource:<id>` with `captures` or `receipts`. The runner reads the adapter snapshot directly. Use `equals` with one matching row and a scalar field, `sum_equals` with an integer field, or `count_equals` without a field. An empty sum is zero. Missing or ambiguous equality evidence, invalid sums and otherwise successful runs without assertions are INCONCLUSIVE.
 - Only PASS exits 0 for a run. FAIL exits 1. ERROR, TIMEOUT, CANCELLED, INCONCLUSIVE, UNSUPPORTED and reserved SKIPPED exit 2. Invalid packages and unsupported requirements stop before a run directory is created. Cleanup errors override a successful scenario and are recorded with the failed lease quarantined.
 
@@ -102,4 +118,4 @@ cargo test --workspace
 cargo deny --locked check
 ```
 
-The last command requires cargo-deny. The [Android workflow](.github/workflows/android.yml) runs the Rust suite and live Pixel 5 and Pixel Tablet tests on Android 15. It verifies both the screenshot fallback and interactive scrcpy display and input. The separate [CI template](docs/ci/ci.yml) remains inactive. See [security boundaries](SECURITY.md) and [contribution notes](CONTRIBUTING.md). The original design documents describe future versions as well. Android diagnostics use an existing emulator. App provisioning, mobile SWS actors, an embedded desktop UI and multi-actor scheduling are still pending.
+The last command requires cargo-deny. The [Android workflow](.github/workflows/android.yml) runs the Rust suite and live Pixel 5 and Pixel Tablet tests on Android 15. It verifies both the screenshot fallback and interactive scrcpy display and input. The separate [CI template](docs/ci/ci.yml) remains inactive. See [security boundaries](SECURITY.md) and [contribution notes](CONTRIBUTING.md). The original design documents describe future versions as well. Android diagnostics use an existing emulator. App provisioning, mobile SWS actors and an embedded desktop UI are still pending.

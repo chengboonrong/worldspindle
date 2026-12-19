@@ -269,8 +269,6 @@ pub(crate) struct Registry {
 }
 impl Registry {
     pub fn new(world: &World) -> Self {
-        let (actor, config) = world.actors.first_key_value().expect("validated actor");
-        let links = &config.config;
         let seed = world.world.seed;
         let (tx, events) = mpsc::unbounded_channel();
         let endpoints: BTreeMap<_, Endpoint> = world
@@ -308,18 +306,21 @@ impl Registry {
                 };
             devices.insert(id.0.clone(), device);
         }
-        devices.insert(
-            actor.0.clone(),
-            Box::new(CashierAdapter {
-                payment: links.payment_resource.clone(),
-                printer: links.printer_resource.clone(),
-            }),
-        );
-        // Upstreams, then proxies, then the actor. Cleanup releases leases in reverse.
+        // Upstreams, then proxies, then the actors. Cleanup releases leases in reverse.
         let mut order: Vec<_> = world.resources.iter().collect();
         order.sort_by_key(|(_, r)| matches!(r, Resource::TcpFaultProxy { .. }));
         let mut order: Vec<String> = order.into_iter().map(|(id, _)| id.0.clone()).collect();
-        order.push(actor.0.clone());
+        for (actor, cashier) in &world.actors {
+            let links = &cashier.config;
+            devices.insert(
+                actor.0.clone(),
+                Box::new(CashierAdapter {
+                    payment: links.payment_resource.clone(),
+                    printer: links.printer_resource.clone(),
+                }),
+            );
+            order.push(actor.0.clone());
+        }
         Self {
             devices,
             order,

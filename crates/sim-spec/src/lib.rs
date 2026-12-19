@@ -115,6 +115,35 @@ pub enum Primitive {
     Assert(Assertion),
     InjectFault(Fault),
     Restore(Restore),
+    Barrier(Barrier),
+    /// The loader builds it, parsing each branch's steps like top-level steps.
+    #[serde(skip_deserializing)]
+    Parallel(Parallel),
+}
+/// Branches run concurrently. The block ends when every branch ends, or at the
+/// first halted branch with `fail_fast`.
+#[derive(Debug)]
+pub struct Parallel {
+    pub on_failure: OnFailure,
+    pub branches: Vec<Branch>,
+}
+#[derive(Debug)]
+pub struct Branch {
+    pub id: String,
+    pub steps: Vec<Step>,
+}
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnFailure {
+    FailFast,
+    WaitAll,
+}
+/// Every branch of the block that names the barrier must arrive before any passes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Barrier {
+    pub name: String,
+    pub timeout_ms: u64,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use sim_spec::sha256;
 use std::{fs, process::Command};
 
@@ -132,4 +132,65 @@ fn check(cli: impl Fn() -> Command, world: &str, root: &std::path::Path, cleanup
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn two_tills_through_cli() {
+    let cli = || Command::new(env!("CARGO_BIN_EXE_sim-cli"));
+    let root = tempfile::tempdir().unwrap();
+    let world = format!(
+        "{}/../../examples/restaurant-tills/world.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    assert!(
+        cli()
+            .args(["validate", &world])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for (name, code, status, captures, total) in [
+        ("payment_recovery", 0, "PASS", 2, 4250),
+        ("payment_duplicate_negative", 1, "FAIL", 3, 6700),
+    ] {
+        let out = root.path().join(name);
+        let output = cli()
+            .args(["run", &world, "--scenario", name, "--out"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let dir = fs::read_dir(out).unwrap().next().unwrap().unwrap().path();
+        let read = |file: &str| fs::read(dir.join(file)).unwrap();
+        let report: Value = serde_json::from_slice(&read("report.json")).unwrap();
+        assert_eq!(report["status"], status);
+        let steps = report["steps"].as_array().unwrap();
+        let block = steps.iter().find(|s| s["id"] == "both_tills_take_payment");
+        assert_eq!(
+            block.unwrap()["branches"],
+            json!({"till_a":"PASS","till_b":"PASS"})
+        );
+        let seen = &report["observations"];
+        assert_eq!(
+            seen["payment"]["captures"].as_array().unwrap().len(),
+            captures
+        );
+        assert_eq!(seen["payment"]["total_minor"], total);
+        assert_eq!(seen["printer"]["receipts"].as_array().unwrap().len(), 2);
+        let cleanup: Vec<_> = (report["cleanup"].as_array().unwrap().iter())
+            .map(|c| (c["id"].as_str().unwrap(), c["ok"].as_bool().unwrap()))
+            .collect();
+        let order = ["till_b", "till_a", "link_b", "link_a", "printer", "payment"];
+        assert_eq!(cleanup, order.map(|id| (id, true)));
+        for (file, digest) in report["artifacts"].as_object().unwrap() {
+            assert_eq!(sha256(&read(file)), digest.as_str().unwrap());
+        }
+        for file in fs::read_dir(&dir).unwrap() {
+            let bytes = fs::read(file.unwrap().path()).unwrap();
+            for key in ["ord-2001-pay-1", "ord-2001-pay-2", "ord-2002-pay-1"] {
+                assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()));
+            }
+        }
+    }
 }
