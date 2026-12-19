@@ -434,7 +434,7 @@ mod tests {
         );
         drop(pending);
         for a in [printer, mock, proxy] {
-            assert!(TcpStream::connect(a).await.is_err());
+            crate::assert_refused(a).await;
         }
         let manifest: Value =
             serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();

@@ -71,3 +71,28 @@ pub struct Report {
     #[serde(skip)]
     pub directory: PathBuf,
 }
+
+/// Fails unless `addr` refuses a connection within about a second. A closed
+/// listener lingers while a child spawned by another test thread holds a copy
+/// of its descriptor: until the child's exec, or its exit if the spawn landed
+/// before close-on-exec was set.
+#[cfg(test)]
+pub(crate) async fn assert_refused(addr: std::net::SocketAddr) {
+    for _ in 0..50 {
+        match tokio::net::TcpStream::connect(addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return,
+            _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    }
+    panic!("{addr} never refused a connection");
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    #[should_panic(expected = "never refused a connection")]
+    async fn assert_refused_catches_a_live_listener() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        super::assert_refused(live.local_addr().unwrap()).await;
+    }
+}
