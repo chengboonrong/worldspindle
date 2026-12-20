@@ -438,6 +438,11 @@ impl Parser<'_> {
                     actor.is_some_and(Actor::is_device) == a.operation.is_ui(),
                     "UI operations need an app actor and payment operations a cashier",
                 )?;
+                check(
+                    a.operation != Operation::PressBack
+                        || matches!(actor, Some(Actor::AndroidApp(_))),
+                    "press_back needs an android-app actor; iOS has no system back button",
+                )?;
                 if a.operation.is_ui() {
                     check(a.args.is_none(), "UI operations do not take args")?;
                     if matches!(a.operation, Operation::Swipe | Operation::ScrollTo) {
@@ -456,7 +461,7 @@ impl Parser<'_> {
                         }
                     });
                     let presence = match a.operation {
-                        Operation::LaunchApp => a.selector.is_none(),
+                        Operation::LaunchApp | Operation::PressBack => a.selector.is_none(),
                         Operation::Swipe => true,
                         _ => a.selector.is_some(),
                     };

@@ -45,6 +45,7 @@ Only app actors accept UI operations. Payment and receipt operations stay with c
 | `tap`, `wait_for_element` | required | forbidden | forbidden | forbidden |
 | `type_text` | required | required | forbidden | forbidden |
 | `clear_text` | required | forbidden | forbidden | forbidden |
+| `press_back` | forbidden | forbidden | forbidden | forbidden |
 | `swipe` | optional | forbidden | required | forbidden |
 | `scroll_to` | required | forbidden | required | forbidden |
 | `submit_payment`, `print_receipt` | forbidden | forbidden | forbidden | required |
@@ -53,6 +54,7 @@ Only app actors accept UI operations. Payment and receipt operations stay with c
 - A `selector` has exactly one of `id` (an Android resource ID name or an iOS accessibility identifier) or `text` (visible text). It waits for exactly one match within `timeout_ms`. Several matches end the step with outcome `error`, even if some are off-screen.
 - `type_text` taps its element, then types. Typed and matched text uses letters, digits, space and `_.,@-`, up to 128 characters.
 - `clear_text` taps its element, waits until its text reads the same twice 250 ms apart, then deletes that many characters both before and after the cursor, so it does not matter where the tap put the cursor. It repeats until a pass leaves the text unchanged. An empty field may show its placeholder, which only adds harmless deletions. A field whose text keeps changing ends the step with `timeout`. Follow it with `type_text` to replace a value.
+- `press_back` presses Android's system back button (`KEYCODE_BACK`) and ends once the key is sent. Only `android-app` actors accept it: iOS has no system back button, so a scenario on an `ios-app` actor fails to load. Back first closes an open soft keyboard, so an app sees the press only once the keyboard is gone. Follow it with `wait_for_element` for what back should show.
 - `swipe` moves the **finger** `up`, `down`, `left` or `right` for 500 ms inside the selected element or, without a selector, the screen. Swiping up reveals content below.
 - `scroll_to` takes the same four directions for **travel through the content**, as in Maestro's `scrollUntilVisible`. To find a row further down, set `direction: down`. The finger moves up. The step succeeds when the single match's centre lies inside the screen frame. Otherwise it swipes on the screen, waits 500 ms and checks again. Two consecutive swipes that leave the entire element list unchanged signal the end of the content and yield `error`. One `timeout_ms` bounds the whole search. A UI dump can lack the screen frame mid-transition, for example right after launch. `swipe` without a selector and `scroll_to` then read again every 250 ms within `timeout_ms`.
 - `assert` with `source: ui:<actor>` and `query: elements` reads the device's accessibility tree when the step runs, within 30 seconds rather than the usual 2. Rows have `id`, `text`, `enabled` and `frame`.

@@ -1,0 +1,16 @@
+sws_version: "0.1.0"
+id: back
+# Android only: iOS has no system back button, so the iOS worlds do not list it.
+steps:
+  - id: launch
+    action: {actor: phone, operation: launch_app, timeout_ms: 60000}
+  # A key sent before the window takes input is lost, so wait for the screen first.
+  - id: ready
+    action: {actor: phone, operation: wait_for_element, selector: {id: greet}, timeout_ms: 20000}
+  - id: press_back
+    action: {actor: phone, operation: press_back, timeout_ms: 20000}
+  # The fixture shows the press instead of closing.
+  - id: seen
+    action: {actor: phone, operation: wait_for_element, selector: {text: Back pressed}, timeout_ms: 20000}
+  - id: back_shown
+    assert: {source: "ui:phone", query: elements, filter: {id: greeting}, field: text, operator: equals, expected: Back pressed}

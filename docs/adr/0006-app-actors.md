@@ -30,3 +30,8 @@ Boots are sequential, so a world with both platforms pays both boot times. Each 
 ## Amendment · clear_text · 2026-12-20
 
 `clear_text` taps its element, then sends N deletions before the cursor and N after it, where N is the length of the element's text in the tree: `input keyevent` with `KEYCODE_DEL` (67) and `KEYCODE_FORWARD_DEL` (112) on Android, and `idb ui key-sequence` with HID Backspace (42) and Delete Forward (76) on iOS, in batches of 100 keys. Maestro's `eraseText` (Apache-2.0) sends only backspaces, 50 by default, which leaves text after the cursor when a tap lands mid-text. Counting from the tree avoids a guessed length. Deleting both ways makes the tap position irrelevant. The first live iOS run left "Ada " of "Ada Lovelace": the count most likely came from a read taken before the typed text had fully reached the tree. The step therefore counts from a read that matches the one 250 ms before it, and repeats until a pass changes nothing, which also ends on a placeholder. The step does not check that the field ended empty, because an empty field may report its placeholder; scenarios assert the value they type next.
+
+## Amendment · press_back · 2026-12-20
+
+`press_back` sends `input keyevent 4` (`KEYCODE_BACK`) on Android. iOS has no system back button. Navigation back there is the app's own control, which a selector already reaches, or an edge swipe whose behaviour differs from app to app. So the loader rejects `press_back` on an `ios-app` actor rather than map it to a guess. Maestro's `back` is likewise Android only. The step ends once the key is sent. What back does is the app's business, so scenarios wait for its visible effect. The app adapter lists `press_back` as a capability only for Android actors.
+

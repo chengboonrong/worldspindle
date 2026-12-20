@@ -212,6 +212,15 @@ impl Device {
             Self::Fake(d) => d.tap(x, y),
         }
     }
+    /// Android's system back button. The loader keeps it off iOS actors.
+    pub async fn press_back(&self) -> Result<()> {
+        match self {
+            Self::Android(d) => d.press_back().await,
+            Self::Ios(_) => Err(DeviceError::Invalid("press_back on iOS")),
+            #[cfg(test)]
+            Self::Fake(d) => d.press_back(),
+        }
+    }
     /// Deletes `n` characters before the cursor and `n` after it, so the text
     /// the tree showed goes wherever the tap put the cursor.
     pub async fn clear_text(&self, n: usize) -> Result<()> {

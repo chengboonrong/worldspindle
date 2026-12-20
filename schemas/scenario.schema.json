@@ -65,7 +65,7 @@
           "properties": {
             "operation": {
               "anyOf": [
-                { "enum": ["submit_payment", "print_receipt", "launch_app", "tap", "type_text", "clear_text", "wait_for_element", "swipe", "scroll_to"] },
+                { "enum": ["submit_payment", "print_receipt", "launch_app", "tap", "type_text", "clear_text", "press_back", "wait_for_element", "swipe", "scroll_to"] },
                 { "$ref": "#/$defs/variable" }
               ]
             },

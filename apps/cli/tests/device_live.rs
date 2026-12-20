@@ -177,7 +177,7 @@ fn ios_greeter_end_to_end() {
 #[ignore = "needs ANDROID_HOME, an AVD and hardware acceleration"]
 fn android_greeter_end_to_end() {
     let pkg = package("android", "greeter.apk");
-    for scenario in ["greet", "scroll", "clear"] {
+    for scenario in ["greet", "scroll", "clear", "back"] {
         let (code, report) = run(pkg.path(), "world-android.yaml", scenario);
         assert_eq!(code, 0, "{}", summary(&report));
         check_pass(&report, &["phone"]);

@@ -95,10 +95,23 @@ impl Runner {
                 Actor::IosApp(_) => "ios-app",
                 _ => "android-app",
             };
+            let mut capabilities = vec![
+                "launch_app",
+                "tap",
+                "type_text",
+                "clear_text",
+                "wait_for_element",
+                "swipe",
+                "scroll_to",
+                "elements",
+            ];
+            if matches!(actor, Actor::AndroidApp(_)) {
+                capabilities.push("press_back");
+            }
             let info = json!({
                 "name": name,
                 "version": env!("CARGO_PKG_VERSION"),
-                "capabilities": ["launch_app","tap","type_text","clear_text","wait_for_element","swipe","scroll_to","elements"],
+                "capabilities": capabilities,
                 "fidelity": "real-runtime"
             });
             adapters.insert(id.0.clone(), info);
@@ -955,6 +968,7 @@ impl Ctx<'_> {
         let done = async {
             match (a.operation, &a.selector, a.direction) {
                 (Operation::LaunchApp, _, _) => device.launch().await,
+                (Operation::PressBack, _, _) => device.press_back().await,
                 (Operation::Swipe, selector, Some(direction)) => {
                     let frame = match selector {
                         Some(s) => find(&device, s).await?.frame,

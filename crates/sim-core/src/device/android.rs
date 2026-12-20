@@ -247,6 +247,11 @@ impl App {
         .map(drop)
     }
 
+    pub async fn press_back(&self) -> Result<()> {
+        // KEYCODE_BACK.
+        self.shell(&["input", "keyevent", "4"]).await.map(drop)
+    }
+
     pub async fn clear_text(&self, n: usize) -> Result<()> {
         // KEYCODE_DEL deletes before the cursor, KEYCODE_FORWARD_DEL after it.
         for code in ["67", "112"] {
