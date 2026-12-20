@@ -176,3 +176,9 @@ Findings fixed during verification:
 - Removing the `one_last_row` assertion made the run INCONCLUSIVE (a run needs an assertion), so it is back, with a comment that the `scroll_to` outcome is what shows the row was on screen.
 
 Not verified: Android swipes and scrolling. The local emulator cannot boot on macOS 27.3. Whether a 500 ms `input swipe` flings past a mid-list target is unmeasured (ADR 0006 notes it).
+
+Follow-up from an independent Claude review of that commit (two low-severity findings, both fixed):
+- iOS `launch_app` ended on the first dump that parsed, even one without the screen frame, so a `scroll_to` right after launch could end at once with `runtime_unavailable`. Both screen gestures now read again every 250 ms until a dump has the frame, within the step's `timeout_ms`.
+- A runner test with a fake device that never reports a screen frame shows that `wait_for_element`, `tap` and an element `swipe` still succeed, and that a screen `swipe` and `scroll_to` time out without swiping. Restoring the immediate error makes it fail.
+
+After the fix: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed, `cargo test --workspace --locked` gave 88 passed, 0 failed, 4 ignored, and `ios_greeter_end_to_end` passed on a local iPhone simulator in 243 s with no simulator or idb companion left behind. A second independent review found no defects.

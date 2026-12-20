@@ -1,7 +1,7 @@
 use crate::{
     Error, Report, Result, Status,
     adapters::*,
-    device::{Device, DeviceError, Element},
+    device::{Device, DeviceError, Element, Frame},
     journal::{self, Cause, Journal},
     protocol,
 };
@@ -958,7 +958,7 @@ impl Ctx<'_> {
                 (Operation::Swipe, selector, Some(direction)) => {
                     let frame = match selector {
                         Some(s) => find(&device, s).await?.frame,
-                        None => device.snapshot().await?.screen()?,
+                        None => screen_snapshot(&device).await?.0,
                     };
                     let (from, to) = frame.swipe(direction);
                     device.swipe(from, to).await
@@ -1028,6 +1028,20 @@ async fn find(device: &Device, selector: &Selector) -> crate::device::Result<Ele
     }
 }
 
+/// Polls until a dump has the screen frame, which it can lack mid-transition,
+/// for example right after launch. The caller's deadline bounds it.
+async fn screen_snapshot(
+    device: &Device,
+) -> crate::device::Result<(Frame, crate::device::Snapshot)> {
+    loop {
+        let snapshot = device.snapshot().await?;
+        if let Some(screen) = snapshot.screen {
+            return Ok((screen, snapshot));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 async fn scroll_to(
     device: &Device,
     selector: &Selector,
@@ -1036,8 +1050,7 @@ async fn scroll_to(
     let mut previous = None;
     let mut unchanged = false;
     loop {
-        let snapshot = device.snapshot().await?;
-        let screen = snapshot.screen()?;
+        let (screen, snapshot) = screen_snapshot(device).await?;
         if let Some(e) = unique(&snapshot.elements, selector)?
             && screen.contains_center(e.frame)
         {
