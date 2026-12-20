@@ -182,3 +182,7 @@ Follow-up from an independent Claude review of that commit (two low-severity fin
 - A runner test with a fake device that never reports a screen frame shows that `wait_for_element`, `tap` and an element `swipe` still succeed, and that a screen `swipe` and `scroll_to` time out without swiping. Restoring the immediate error makes it fail.
 
 After the fix: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed, `cargo test --workspace --locked` gave 88 passed, 0 failed, 4 ignored, and `ios_greeter_end_to_end` passed on a local iPhone simulator in 243 s with no simulator or idb companion left behind. A second independent review found no defects.
+
+# MVP · Scroll and swipe on Android through Simee · 20 December 2026
+
+The tree of this branch merged with `main` after #6 was tested locally. `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed. `cargo test --workspace --locked` gave 105 passed, 0 failed, 4 ignored. `android_greeter_end_to_end` with `WORLDSPINDLE_ANDROID_RUNNER=simee WORLDSPINDLE_AVD=ws_simee_golden` ran `greet`, `scroll` and the negative scenario in 124 s and passed. Afterwards ADB listed no device and no `emu` or QEMU process was left. This closes "Not verified: Android swipes and scrolling" from the scroll entry. Whether a 500 ms `input swipe` flings past a target in the middle of a list is still unmeasured; the fixture's `scroll_to row-40` and `scroll_to name up` did not overshoot.
