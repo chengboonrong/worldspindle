@@ -44,7 +44,7 @@ fn visibility_depends_on_the_unrounded_center() {
 
 #[test]
 fn android_screen_uses_the_first_node() {
-    let screen = android::parse(UI.as_bytes()).unwrap().screen().unwrap();
+    let screen = android::parse(UI.as_bytes()).unwrap().screen.unwrap();
     assert_eq!(
         screen,
         Frame {
@@ -60,10 +60,7 @@ fn android_screen_uses_the_first_node() {
         UI.replace("[0,0][1080,2400]", "[0,0][0,2400]"),
     ] {
         let snapshot = android::parse(bad.as_bytes()).unwrap();
-        assert!(matches!(
-            snapshot.screen(),
-            Err(DeviceError::Invalid("screen frame"))
-        ));
+        assert_eq!(snapshot.screen, None);
     }
 }
 
@@ -116,7 +113,7 @@ fn ios_screen_comes_from_the_application_frame() {
     let snapshot = ios::parse(json).unwrap();
     assert!(snapshot.elements.is_empty());
     assert_eq!(
-        snapshot.screen().unwrap(),
+        snapshot.screen.unwrap(),
         Frame {
             x: 0.0,
             y: 0.0,
@@ -131,10 +128,7 @@ fn ios_screen_comes_from_the_application_frame() {
     ] {
         // Elements still parse, so taps and waits keep polling.
         let snapshot = ios::parse(bad.as_bytes()).unwrap();
-        assert!(matches!(
-            snapshot.screen(),
-            Err(DeviceError::Invalid("screen frame"))
-        ));
+        assert_eq!(snapshot.screen, None);
     }
 }
 

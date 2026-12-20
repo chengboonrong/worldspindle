@@ -1,6 +1,7 @@
 //! An in-memory Greeter for runner tests. An `android-app` actor whose AVD name
 //! starts with `fake` boots one. `fake-noboot` fails to boot, `fake-twin` shows
 //! two `greet` buttons, `fake-list` adds 30 scrollable rows,
+//! `fake-noscreen` never reports a screen frame once launched,
 //! `fake-stuck` never finishes shutting down, and
 //! `fake-leak` is cancelled during boot and then fails to clean up.
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
@@ -103,7 +104,7 @@ impl Fake {
             }
         }
         Snapshot {
-            screen: Some(screen),
+            screen: (self.kind != "fake-noscreen").then_some(screen),
             elements: out,
         }
     }

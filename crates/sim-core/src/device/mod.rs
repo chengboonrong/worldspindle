@@ -69,11 +69,6 @@ pub(crate) struct Snapshot {
     pub screen: Option<Frame>,
     pub elements: Vec<Element>,
 }
-impl Snapshot {
-    pub fn screen(&self) -> Result<Frame> {
-        self.screen.ok_or(DeviceError::Invalid("screen frame"))
-    }
-}
 
 /// One accessibility node, normalized across platforms. `text` is the visible
 /// text: an Android node's text or content description, or an iOS element's

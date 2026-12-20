@@ -923,6 +923,32 @@ async fn swipe_waits_for_a_missing_target_without_moving() {
 }
 
 #[tokio::test]
+async fn a_missing_screen_frame_only_holds_back_screen_gestures() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: wait, action: {actor: phone, operation: wait_for_element, selector: {id: name}, timeout_ms: 1000}}
+  - {id: tap, action: {actor: phone, operation: tap, selector: {id: greet}, timeout_ms: 1000}}
+  - {id: element, action: {actor: phone, operation: swipe, selector: {id: greet}, direction: left, timeout_ms: 1000}}
+  - {id: screen, action: {actor: phone, operation: swipe, direction: down, timeout_ms: 300, expect_outcome: timeout}}
+  - {id: scroll, action: {actor: phone, operation: scroll_to, selector: {id: name}, direction: down, timeout_ms: 300, expect_outcome: timeout}}
+  - {id: count, assert: {source: "ui:phone", query: elements, filter: {id: greet}, operator: count_equals, expected: 1}}
+"#;
+    let (_dir, p) = app_world("fake-noscreen", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    for (i, outcome) in ["ok", "ok", "ok", "ok", "timeout", "timeout"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(rep.steps[i]["outcome"], *outcome, "step {i}");
+    }
+    // The screen gestures kept polling instead of swiping a guessed frame.
+    let log = rep.cleanup[0]["device"]["log"].as_array().unwrap();
+    assert_eq!(log.last().unwrap(), "swipe 80 25 20 25", "{log:?}");
+}
+
+#[tokio::test]
 async fn scroll_deadline_includes_settling() {
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}
