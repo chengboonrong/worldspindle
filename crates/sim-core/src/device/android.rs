@@ -261,7 +261,9 @@ impl App {
             "-v",
             "threadtime",
             "-t",
-            "20000",
+            // Per buffer (main, system, crash): 20,000 gave 31,000 lines and
+            // 4.7 MB in one live run, too close to the 8 MiB limit.
+            "6000",
         ];
         (self.android)
             .adb_run(&args, 8 * 1024 * 1024, Duration::from_secs(30), true)

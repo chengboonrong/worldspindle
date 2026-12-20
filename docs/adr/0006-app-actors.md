@@ -21,7 +21,7 @@ We compared idb with Appium's [WebDriverAgent](https://github.com/appium/WebDriv
 
 `examples/greeter` runs one scenario file unchanged on an Android world and an iOS world, plus a world with both platforms in a `parallel` block. Its fixture apps build from source with SDK command-line tools and `swiftc`, so no binaries are committed.
 
-Boots are sequential, so a world with both platforms pays both boot times. Each UI read spawns a tool, about 0.3 seconds on iOS and more for a UIAutomator dump. Selectors cannot yet read device logs, handle system dialogs or reach apps on physical devices. Text input is limited to the safe alphabet above. On iOS, apps reach host network services directly, so per-actor network faults need the proxy design planned for v0.5. Compose apps need `testTagsAsResourceId` for `id` selectors. Hosts other than macOS can run Android actors only.
+Boots are sequential, so a world with both platforms pays both boot times. Each UI read spawns a tool, about 0.3 seconds on iOS and more for a UIAutomator dump. Selectors cannot yet handle system dialogs or reach apps on physical devices. Text input is limited to the safe alphabet above. On iOS, apps reach host network services directly, so per-actor network faults need the proxy design planned for v0.5. Compose apps need `testTagsAsResourceId` for `id` selectors. Hosts other than macOS can run Android actors only.
 
 ## Amendment · 2026-12-20
 
@@ -34,4 +34,8 @@ Boots are sequential, so a world with both platforms pays both boot times. Each 
 ## Amendment · press_back · 2026-12-20
 
 `press_back` sends `input keyevent 4` (`KEYCODE_BACK`) on Android. iOS has no system back button. Navigation back there is the app's own control, which a selector already reaches, or an edge swipe whose behaviour differs from app to app. So the loader rejects `press_back` on an `ios-app` actor rather than map it to a guess. Maestro's `back` is likewise Android only. The step ends once the key is sent. What back does is the app's business, so scenarios wait for its visible effect. The app adapter lists `press_back` as a capability only for Android actors.
+
+## Amendment · device logs · 2026-12-20
+
+Before teardown the runner keeps `<actor>-device.log` with the screen and UI tree, independently of them, and records its SHA-256. Android clears the log buffers with `adb logcat -c` once boot completes, so the dump (`logcat -d -v threadtime -t 6000`, a count that applies to each buffer: 20,000 gave 31,000 lines and 4.7 MB in one live run) covers this run. It covers the whole device, because crashes and ANRs are logged by system processes. iOS reads the app's `CFBundleExecutable` with `plutil` before creating the simulator. The name must be 1 to 64 letters, digits, space or `_-.` before it goes into the `log show --predicate 'process == "<name>"'` filter, so a crafted bundle cannot change the predicate. The window is `--last` the seconds since boot plus 5. Both reads are bounded at 8 MiB and time out after 30 s (Android) or 60 s (iOS). An unreadable or oversized log is a run error rather than a silent gap. The three slices were implemented in parallel by Codex (`gpt-6.3-astra`) at the owner's request, against an interface Claude committed first.
 

@@ -80,7 +80,7 @@ case "$tool $*" in
       clear_failed) fail "clear failed";;
       cancel_clear) touch ready; exec /bin/sleep 5;;
     esac;;
-  "adb -s emulator-5554 logcat -d -v threadtime -t 20000")
+  "adb -s emulator-5554 logcat -d -v threadtime -t 6000")
     case "$mode" in
       dump_failed) fail "dump failed";;
       overflow) exec head -c 8388609 /dev/zero;;
@@ -207,7 +207,7 @@ async fn logs_return_the_recent_dump_unchanged() {
     assert_eq!(app.logs().await.unwrap(), b"first\nsecond\n");
     assert_eq!(
         &f.calls()[before..],
-        ["adb -s emulator-5554 logcat -d -v threadtime -t 20000"]
+        ["adb -s emulator-5554 logcat -d -v threadtime -t 6000"]
     );
     app.shutdown().await.unwrap();
 }
