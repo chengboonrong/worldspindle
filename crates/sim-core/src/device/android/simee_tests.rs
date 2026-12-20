@@ -71,6 +71,7 @@ case "$tool $*" in
         if [ ! -f queried ]; then touch queried; echo golden; exit 0; fi;;
     esac
     printf 'clone\nOK\n';;
+  "adb -s emulator-5554 emu kill") echo Shutdown > state; touch killed;;
   "adb -s emulator-5554 shell getprop sys.boot_completed") echo 1;;
   "adb -s emulator-5554 shell settings put global "*) ;;
   "adb -s emulator-5554 install "*)
@@ -329,4 +330,37 @@ async fn cancellation_during_name_lookup_stops_the_clone() {
         f.calls(),
         [CLONE, BOOT, DEVICES, NAME, LIST, STOP, LIST, DELETE, LIST]
     );
+}
+
+/// Teardown is never cancelled: an SDK emulator that exits cleanly after the
+/// run was cancelled must not be reported as still listed (and quarantined).
+#[tokio::test]
+async fn cancelled_sdk_teardown_still_confirms_disconnect() {
+    let f = Fixture::new("ok");
+    let dir = f.dir.path();
+    fs::write(dir.join("state"), "Booted\n").unwrap();
+    let emulator = dir.join("emulator");
+    fs::write(
+        &emulator,
+        "#!/bin/sh\nwhile [ ! -f \"${0%/*}/killed\" ]; do sleep 0.01; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&emulator, fs::Permissions::from_mode(0o700)).unwrap();
+    let child = tokio::process::Command::new(&emulator)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let app = App {
+        android: Android::with_adb(dir.join("adb"), f.cancel.subscribe()),
+        serial: "emulator-5554".into(),
+        component: String::new(),
+        instance: RefCell::new(Some(Instance::Sdk(child))),
+    };
+    f.cancel.send(true).unwrap();
+    let info = tokio::time::timeout(Duration::from_secs(5), app.shutdown())
+        .await
+        .expect("teardown should not wait out the retry loop")
+        .unwrap();
+    assert_eq!(info["graceful"], true);
+    assert_eq!(f.calls(), ["adb -s emulator-5554 emu kill", DEVICES]);
 }

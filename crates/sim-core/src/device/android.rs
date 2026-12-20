@@ -289,14 +289,16 @@ impl App {
                 .map_err(|e| Error::Tool("kill emulator", e.to_string()))?;
         }
         // The launcher may not own the QEMU process, so check ADB lets go of it.
-        wait_for_disconnect(&self.android, &self.serial, true).await?;
+        wait_for_disconnect(&self.android, &self.serial).await?;
         Ok(json!({"serial": self.serial, "graceful": asked && !forced}))
     }
 }
 
-async fn wait_for_disconnect(android: &Android, serial: &str, cancellable: bool) -> Result<()> {
+/// Teardown only, so never cancelled: a cancelled run must still confirm that
+/// ADB let go of the emulator rather than report it as leaked.
+async fn wait_for_disconnect(android: &Android, serial: &str) -> Result<()> {
     for _ in 0..20 {
-        match android.serials(cancellable).await {
+        match android.serials(false).await {
             Ok(list) if !list.iter().any(|s| s == serial) => return Ok(()),
             _ => sleep(Duration::from_millis(500)).await,
         }
@@ -459,7 +461,7 @@ impl Simee {
         serial: Option<&str>,
     ) -> Result<Value> {
         if let Some(serial) = serial {
-            wait_for_disconnect(android, serial, false).await?;
+            wait_for_disconnect(android, serial).await?;
         } else if self.state(android).await?.as_deref() != Some("Shutdown") {
             return Err(Error::Tool(
                 "simee list",
