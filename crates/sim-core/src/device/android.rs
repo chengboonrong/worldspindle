@@ -1,9 +1,23 @@
-//! An existing AVD booted read-only on a free console port, so the AVD on disk
-//! never changes and parallel runs never share an instance.
-use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
-use crate::android::{Android, AndroidError};
+//! The SDK boots an AVD read-only. Simee boots a disposable clone of a golden
+//! AVD. Once the serial is known both runners use the same ADB commands.
+#[cfg(all(test, unix))]
+mod simee_tests;
+
+use super::{DeviceError as Error, Element, Frame, Result, Snapshot, on_path};
+use crate::{
+    android::{Android, AndroidError},
+    process::output,
+};
 use serde_json::{Value, json};
-use std::{cell::RefCell, net::TcpListener, path::Path, process::Stdio, time::Duration};
+use sim_spec::{AndroidApp, AndroidRunner};
+use std::{
+    cell::RefCell,
+    env,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     process::Child,
     sync::watch,
@@ -22,20 +36,89 @@ pub(crate) struct App {
     android: Android,
     serial: String,
     component: String,
-    /// The emulator process. Dropping it kills the emulator.
-    child: RefCell<Option<Child>>,
+    instance: RefCell<Option<Instance>>,
+}
+
+enum Instance {
+    Sdk(Child),
+    Simee(Simee),
+}
+
+struct Simee {
+    exe: PathBuf,
+    name: String,
 }
 
 impl App {
     pub async fn boot(
-        spec: &sim_spec::AndroidApp,
+        spec: &AndroidApp,
         apk: &Path,
+        name: &str,
         log: &Path,
         cancel: watch::Receiver<bool>,
     ) -> Result<(Self, Value)> {
+        let simee = match spec.runner {
+            AndroidRunner::Sdk => None,
+            AndroidRunner::Simee => {
+                Some(on_path("simee", &env::var_os("PATH").unwrap_or_default())?)
+            }
+        };
         let android = Android::discover(cancel.clone()).map_err(|_| Error::Missing("adb"))?;
+        Self::boot_with_tools(spec, apk, name, log, cancel, android, simee).await
+    }
+
+    async fn boot_with_tools(
+        spec: &AndroidApp,
+        apk: &Path,
+        name: &str,
+        log: &Path,
+        cancel: watch::Receiver<bool>,
+        android: Android,
+        simee: Option<PathBuf>,
+    ) -> Result<(Self, Value)> {
+        let (serial, instance) = match simee {
+            None => {
+                let (serial, child) = Self::start_sdk(&android, spec, log).await?;
+                (serial, Instance::Sdk(child))
+            }
+            Some(exe) => {
+                let clone = Simee {
+                    exe,
+                    name: name.into(),
+                };
+                let serial = clone.start(&android, spec, cancel.clone()).await?;
+                (serial, Instance::Simee(clone))
+            }
+        };
+        let app = Self {
+            android,
+            serial,
+            component: String::new(),
+            instance: RefCell::new(Some(instance)),
+        };
+        match app.prepare(spec, apk, log, cancel).await {
+            Ok((component, mut info)) => {
+                if spec.runner == AndroidRunner::Simee {
+                    info["runner"] = json!(spec.runner);
+                    info["golden"] = json!(spec.avd);
+                    info["clone"] = json!(name);
+                }
+                Ok((Self { component, ..app }, info))
+            }
+            Err(e) => Err(e.after_cleanup(app.shutdown().await)),
+        }
+    }
+
+    async fn start_sdk(
+        android: &Android,
+        spec: &AndroidApp,
+        log: &Path,
+    ) -> Result<(String, Child)> {
         let emulator = android.emulator().map_err(|_| Error::Missing("emulator"))?;
-        let taken = android.serials().await.map_err(adb_err("adb devices"))?;
+        let taken = android
+            .serials(true)
+            .await
+            .map_err(adb_err("adb devices"))?;
         let port = free_port(&taken)?;
         let serial = format!("emulator-{port}");
         let mut command = android.command(&emulator);
@@ -50,29 +133,20 @@ impl App {
         let child = command
             .spawn()
             .map_err(|e| Error::Tool("start emulator", e.to_string()))?;
-        let app = Self {
-            android,
-            serial,
-            component: String::new(),
-            child: RefCell::new(Some(child)),
-        };
-        match app.prepare(spec, apk, log, cancel).await {
-            Ok((component, info)) => Ok((Self { component, ..app }, info)),
-            Err(e) => Err(e.after_cleanup(app.shutdown().await)),
-        }
+        Ok((serial, child))
     }
 
     async fn prepare(
         &self,
-        spec: &sim_spec::AndroidApp,
+        spec: &AndroidApp,
         apk: &Path,
         log: &Path,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(String, Value)> {
         let deadline = Instant::now() + Duration::from_millis(spec.boot_timeout_ms);
         loop {
-            if let Some(status) =
-                (self.child.borrow_mut().as_mut()).and_then(|c| c.try_wait().ok().flatten())
+            if let Some(Instance::Sdk(child)) = self.instance.borrow_mut().as_mut()
+                && let Ok(Some(status)) = child.try_wait()
             {
                 return Err(Error::Exited(status.code(), last_line(log)));
             }
@@ -187,11 +261,14 @@ impl App {
             .map_err(adb_err("screencap"))
     }
 
-    /// Asks the emulator to exit, then kills it if it has not exited in time.
-    /// The AVD is read-only, so nothing persists either way.
     pub async fn shutdown(&self) -> Result<Value> {
-        let Some(mut child) = self.child.borrow_mut().take() else {
-            return Ok(json!({"emulator":"not running"}));
+        let instance = self.instance.borrow_mut().take();
+        let mut child = match instance {
+            None => return Ok(json!({"emulator":"not running"})),
+            Some(Instance::Simee(clone)) => {
+                return clone.shutdown(&self.android, Some(&self.serial)).await;
+            }
+            Some(Instance::Sdk(child)) => child,
         };
         // An emulator that already exited may have lost its port to another
         // instance, which now owns the serial. Never send that one `emu kill`.
@@ -212,19 +289,226 @@ impl App {
                 .map_err(|e| Error::Tool("kill emulator", e.to_string()))?;
         }
         // The launcher may not own the QEMU process, so check ADB lets go of it.
-        for _ in 0..20 {
-            match self.android.serials().await {
-                Ok(list) if !list.contains(&self.serial) => {
-                    return Ok(json!({"serial": self.serial, "graceful": asked && !forced}));
+        wait_for_disconnect(&self.android, &self.serial, true).await?;
+        Ok(json!({"serial": self.serial, "graceful": asked && !forced}))
+    }
+}
+
+async fn wait_for_disconnect(android: &Android, serial: &str, cancellable: bool) -> Result<()> {
+    for _ in 0..20 {
+        match android.serials(cancellable).await {
+            Ok(list) if !list.iter().any(|s| s == serial) => return Ok(()),
+            _ => sleep(Duration::from_millis(500)).await,
+        }
+    }
+    Err(Error::Tool(
+        "stop emulator",
+        format!("{serial} is still listed by adb"),
+    ))
+}
+
+impl Simee {
+    // Clone and cleanup must finish even when the run is cancelled.
+    async fn run_uncancelled(
+        &self,
+        android: &Android,
+        step: &'static str,
+        args: &[&str],
+    ) -> Result<Vec<u8>> {
+        let mut cmd = android.command(&self.exe);
+        cmd.args(args);
+        output(cmd, 4 * 1024 * 1024, Duration::from_secs(60), None)
+            .await
+            .map_err(Error::tool(step))
+    }
+
+    async fn start(
+        &self,
+        android: &Android,
+        spec: &AndroidApp,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<String> {
+        if *cancel.borrow() {
+            return Err(Error::Cancelled);
+        }
+        let args = [
+            "clone",
+            &spec.avd,
+            &self.name,
+            "--created-by",
+            "worldspindle",
+        ];
+        if let Err(e) = self.run_uncancelled(android, "simee clone", &args).await {
+            // A timed-out clone may already have created this run's AVD.
+            return Err(match self.state(android).await {
+                Ok(None) => e,
+                Ok(Some(_)) => e.after_cleanup(self.delete(android).await),
+                Err(check) => e.after_cleanup(Err(check)),
+            });
+        }
+        if *cancel.borrow() {
+            return Err(Error::Cancelled.after_cleanup(self.delete(android).await));
+        }
+        // Even a cancelled boot may already have started the emulator.
+        match self.boot(android, spec.boot_timeout_ms, cancel).await {
+            Ok(serial) => Ok(serial),
+            Err(e) => Err(e.after_cleanup(self.shutdown(android, None).await)),
+        }
+    }
+
+    async fn boot(
+        &self,
+        android: &Android,
+        timeout_ms: u64,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<String> {
+        let timeout = Duration::from_millis(timeout_ms);
+        let deadline = Instant::now() + timeout;
+        let seconds = timeout_ms.div_ceil(1000).to_string();
+        let mut cmd = android.command(&self.exe);
+        cmd.args(["boot", &self.name, "--timeout", &seconds]);
+        output(cmd, SMALL, timeout, Some(cancel.clone()))
+            .await
+            .map_err(Error::tool("simee boot"))?;
+
+        // ADB can lag behind Simee. Bound even an in-flight lookup by the
+        // time left from boot, and never retry an ambiguous result.
+        let poll = async {
+            loop {
+                if let Some(serial) = self.find_serial(android).await? {
+                    return Ok(serial);
                 }
-                _ => sleep(Duration::from_millis(500)).await,
+                sleep(Duration::from_millis(500)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            Ok(_) = cancel.wait_for(|c| *c) => Err(Error::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(self.serial_error()),
+            result = poll => result,
+        }
+    }
+
+    fn serial_error(&self) -> Error {
+        Error::Tool(
+            "adb emu avd name",
+            format!("expected exactly one emulator named {}", self.name),
+        )
+    }
+
+    async fn find_serial(&self, android: &Android) -> Result<Option<String>> {
+        let mut found = None;
+        for serial in android
+            .serials(true)
+            .await
+            .map_err(adb_err("adb devices"))?
+        {
+            let args = ["-s", &serial, "emu", "avd", "name"];
+            // Another emulator, offline or not ours, must not fail this boot.
+            let out = match android
+                .adb_run(&args, SMALL, Duration::from_secs(15), true)
+                .await
+            {
+                Ok(out) => out,
+                Err(AndroidError::Cancelled) => return Err(Error::Cancelled),
+                Err(_) => continue,
+            };
+            if avd_name(&out) == Some(&self.name) && found.replace(serial).is_some() {
+                return Err(self.serial_error());
             }
         }
-        Err(Error::Tool(
-            "stop emulator",
-            format!("{} is still listed by adb", self.serial),
-        ))
+        Ok(found)
     }
+
+    async fn list(&self, android: &Android) -> Result<Vec<u8>> {
+        let args = ["list", "--platform", "android", "--json"];
+        self.run_uncancelled(android, "simee list", &args).await
+    }
+
+    async fn state(&self, android: &Android) -> Result<Option<String>> {
+        clone_state(&self.list(android).await?, &self.name)
+    }
+
+    async fn shutdown(&self, android: &Android, serial: Option<&str>) -> Result<Value> {
+        let Some(state) = self.state(android).await? else {
+            return Ok(json!({"clone": self.name, "serial": serial, "deleted": true}));
+        };
+        let stopped = if state == "Shutdown" {
+            Ok(())
+        } else {
+            self.run_uncancelled(android, "simee shutdown", &["shutdown", &self.name])
+                .await
+                .map(drop)
+        };
+
+        // Even a failed shutdown may have stopped the emulator. Verify that
+        // independently before deleting, and report both failures if needed.
+        let cleanup = self.verify_stopped_and_delete(android, serial).await;
+        match (stopped, cleanup) {
+            (Err(stop), Err(later)) => {
+                Err(Error::Tool("simee cleanup", format!("{stop}; {later}")))
+            }
+            (Err(stop), _) => Err(stop),
+            (Ok(()), result) => result,
+        }
+    }
+
+    async fn verify_stopped_and_delete(
+        &self,
+        android: &Android,
+        serial: Option<&str>,
+    ) -> Result<Value> {
+        if let Some(serial) = serial {
+            wait_for_disconnect(android, serial, false).await?;
+        } else if self.state(android).await?.as_deref() != Some("Shutdown") {
+            return Err(Error::Tool(
+                "simee list",
+                format!("could not confirm Shutdown state for clone {}", self.name),
+            ));
+        }
+        let mut info = self.delete(android).await?;
+        info["serial"] = json!(serial);
+        Ok(info)
+    }
+
+    async fn delete(&self, android: &Android) -> Result<Value> {
+        self.run_uncancelled(android, "simee delete", &["delete", &self.name])
+            .await?;
+        let list = self.list(android).await?;
+        verify_deleted(&list, &self.name)?;
+        Ok(json!({"clone": self.name, "deleted": true}))
+    }
+}
+
+/// The console replies with the AVD name on the first line and OK on the second.
+pub(super) fn avd_name(out: &[u8]) -> Option<&str> {
+    let name = std::str::from_utf8(out).ok()?.lines().next()?.trim();
+    (!name.is_empty() && name != "OK").then_some(name)
+}
+
+fn clone_state(list: &[u8], name: &str) -> Result<Option<String>> {
+    let rows: Vec<Value> =
+        serde_json::from_slice(list).map_err(|_| Error::Invalid("simee list"))?;
+    let mut state = None;
+    for row in rows {
+        if row["name"].as_str().ok_or(Error::Invalid("simee list"))? == name {
+            let value = row["state"].as_str().ok_or(Error::Invalid("simee list"))?;
+            if state.replace(value.to_owned()).is_some() {
+                return Err(Error::Invalid("simee list"));
+            }
+        }
+    }
+    Ok(state)
+}
+
+pub(super) fn verify_deleted(list: &[u8], name: &str) -> Result<()> {
+    if clone_state(list, name)?.is_some() {
+        return Err(Error::Tool(
+            "simee delete",
+            format!("clone {name} is still listed"),
+        ));
+    }
+    Ok(())
 }
 
 /// The emulator's own output, kept in the run directory for diagnosis.

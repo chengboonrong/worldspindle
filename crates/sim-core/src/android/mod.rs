@@ -101,6 +101,17 @@ pub struct Android {
     tools: Tools,
 }
 impl Android {
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_adb(adb: PathBuf, cancel: watch::Receiver<bool>) -> Self {
+        Self {
+            tools: Tools {
+                adb,
+                scrcpy: None,
+                cancel,
+            },
+        }
+    }
+
     pub fn discover(cancel: watch::Receiver<bool>) -> Result<Self> {
         Ok(Self {
             tools: Tools {
@@ -115,9 +126,9 @@ impl Android {
     pub(crate) fn emulator(&self) -> Result<PathBuf> {
         discover("emulator").ok_or(Error::Missing)
     }
-    pub(crate) async fn serials(&self) -> Result<Vec<String>> {
+    pub(crate) async fn serials(&self, cancellable: bool) -> Result<Vec<String>> {
         Ok(self
-            .inventory()
+            .inventory(cancellable)
             .await?
             .into_iter()
             .map(|e| e.serial)
@@ -137,11 +148,15 @@ impl Android {
             .run(&self.tools.adb, args, limit, deadline, cancellable)
             .await
     }
-    async fn inventory(&self) -> Result<Vec<Emulator>> {
+    async fn inventory(&self, cancellable: bool) -> Result<Vec<Emulator>> {
         devices(
             &self
-                .tools
-                .adb(&["devices", "-l"], SMALL)
+                .adb_run(
+                    &["devices", "-l"],
+                    SMALL,
+                    Duration::from_secs(15),
+                    cancellable,
+                )
                 .await
                 .map_err(|e| e.at("adb devices"))?,
         )
@@ -150,7 +165,7 @@ impl Android {
         if !serial_ok(id) {
             return Err(Error::Target);
         }
-        let list = self.inventory().await?;
+        let list = self.inventory(true).await?;
         let mut matches = list.iter().filter(|e| e.serial == id);
         if !matches.next().is_some_and(|e| e.state == "device") || matches.next().is_some() {
             return Err(Error::Target);
@@ -171,7 +186,7 @@ impl Android {
             .adb(&["version"], SMALL)
             .await
             .map_err(|e| e.at("adb version"))?;
-        let rows = self.inventory().await?;
+        let rows = self.inventory(true).await?;
         let scrcpy = if let Some(exe) = &self.tools.scrcpy {
             match self
                 .tools

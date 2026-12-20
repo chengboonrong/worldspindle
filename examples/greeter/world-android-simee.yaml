@@ -1,0 +1,23 @@
+sws_version: "0.1.0"
+metadata:
+  id: greeter_android
+  name: Greeter on an Android emulator
+  version: "0.1.0"
+world:
+  seed: 7
+  clock: monotonic
+  isolation: local
+actors:
+  phone:
+    adapter: android-app
+    config:
+      # Simee boots a disposable clone of this golden AVD.
+      runner: simee
+      avd: ws_simee_golden
+      apk: apps/greeter.apk
+      package: dev.worldspindle.greeter
+resources: {}
+scenarios:
+  - scenarios/greet.yaml
+  - scenarios/greet_wrong_name_negative.yaml
+  - scenarios/scroll.yaml

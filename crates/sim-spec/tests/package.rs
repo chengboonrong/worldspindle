@@ -380,6 +380,31 @@ fn app_package(world: &str, case: &str) -> Result<sim_spec::Package, SpecError> 
 }
 
 #[test]
+fn android_runner_defaults_to_sdk_and_only_serializes_overrides() {
+    use sim_spec::{Actor, ActorId, AndroidRunner};
+
+    for (field, expected) in [
+        ("", AndroidRunner::Sdk),
+        ("runner: sdk, ", AndroidRunner::Sdk),
+        ("runner: simee, ", AndroidRunner::Simee),
+    ] {
+        let world = APP_WORLD.replace("avd:", &format!("{field}avd:"));
+        let p = app_package(&world, APP_CASE).unwrap();
+        let Actor::AndroidApp(app) = &p.world.actors[&ActorId("droid".into())] else {
+            panic!()
+        };
+        assert_eq!(app.runner, expected);
+        let config = json!(app);
+        if expected == AndroidRunner::Sdk {
+            assert!(config.get("runner").is_none());
+        } else {
+            assert_eq!(config["runner"], "simee");
+        }
+    }
+    assert!(serde_json::from_value::<AndroidRunner>(json!("qemu")).is_err());
+}
+
+#[test]
 fn app_actors_hash_their_builds() {
     let p = app_package(APP_WORLD, APP_CASE).unwrap();
     assert_eq!(p.hashes["apps/app.apk"], sim_spec::sha256(b"apk"));
@@ -413,6 +438,7 @@ fn invalid_app_worlds() {
         ("app: apps/App.app", "app: apps/app.apk"),
         ("apk: apps/app.apk", "apk: apps/.hidden.apk"),
         ("avd: worldspindle_phone", "avd: 'my phone'"),
+        ("avd:", "runner: qemu, avd:"),
         ("package: dev.app}", "package: 'dev.app;reboot'}"),
         ("bundle_id: dev.app", "bundle_id: dev/app"),
         ("bundle_id: dev.app", "bundle_id: -dev.app"),
