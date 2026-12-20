@@ -3,6 +3,7 @@
 //! two `greet` buttons, `fake-list` adds 30 scrollable rows,
 //! `fake-lag` shows half of the typed name in the next two reads,
 //! `fake-noscreen` never reports a screen frame once launched,
+//! `fake-nolog` fails to read the action log,
 //! `fake-stuck` never finishes shutting down, and
 //! `fake-leak` is cancelled during boot and then fails to clean up.
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
@@ -161,9 +162,16 @@ impl Fake {
         }
         Ok(())
     }
-    /// Stub for the device-logs slice; replaced by the core implementation.
     pub fn logs(&self) -> Result<Vec<u8>> {
-        Err(Error::Invalid("fake logs not implemented"))
+        if self.kind == "fake-nolog" {
+            return Err(Error::Tool("read fake log", "unavailable".into()));
+        }
+        let mut bytes = Vec::new();
+        for entry in &self.state.borrow().log {
+            bytes.extend_from_slice(entry.as_bytes());
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
     }
     pub fn press_back(&self) -> Result<()> {
         self.log("back".into());
