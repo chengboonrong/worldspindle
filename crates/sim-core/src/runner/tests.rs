@@ -808,6 +808,138 @@ async fn app_actor_drives_the_ui_and_asserts_from_its_tree() {
 }
 
 #[tokio::test]
+async fn scroll_to_swipes_up_until_an_offscreen_row_is_visible() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: present, assert: {source: "ui:phone", query: elements, filter: {id: row-25}, operator: count_equals, expected: 1}}
+  - {id: scroll, action: {actor: phone, operation: scroll_to, selector: {id: row-25}, direction: down, timeout_ms: 30000}}
+"#;
+    let (_dir, p) = app_world("fake-list", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(step(&rep, "scroll")["outcome"], "ok");
+    // The row's centre starts at 610 and moves up 120 per swipe.
+    let up = "swipe 50 160 50 40";
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", up, up, up, up])
+    );
+    let accepted: Vec<_> = events(&rep)
+        .into_iter()
+        .filter(|e| e["type"] == "action.accepted")
+        .collect();
+    assert_eq!(
+        accepted[0]["payload"],
+        json!({"operation":"launch_app","selector":null})
+    );
+    assert_eq!(accepted[1]["payload"]["direction"], "down");
+}
+
+#[tokio::test]
+async fn scroll_to_stops_after_two_unchanged_swipes() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: absent, action: {actor: phone, operation: scroll_to, selector: {id: row-99}, direction: down, timeout_ms: 30000}}
+"#;
+    let (_dir, p) = app_world("fake-list", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(rep.steps[1]["outcome"], "error");
+    assert!(rep.errors.iter().any(|e| e.contains("end of the content")));
+    assert!(rep.duration_ms < 15000);
+    // Launch, five swipes to the bottom, then two without movement.
+    assert_eq!(rep.cleanup[0]["device"]["log"].as_array().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn expected_scroll_miss_passes_without_errors() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: absent, action: {actor: phone, operation: scroll_to, selector: {id: row-99}, direction: up, timeout_ms: 30000, expect_outcome: error}}
+  - {id: count, assert: {source: "ui:phone", query: elements, filter: {id: row-99}, operator: count_equals, expected: 0}}
+"#;
+    let (_dir, p) = app_world("fake-list", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(rep.steps[1]["outcome"], "error");
+    assert!(rep.errors.is_empty());
+    let down = "swipe 50 40 50 160";
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", down, down])
+    );
+}
+
+#[tokio::test]
+async fn swipe_uses_the_element_or_screen_frame() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: button, action: {actor: phone, operation: swipe, selector: {id: greet}, direction: left}}
+  - {id: screen, action: {actor: phone, operation: swipe, direction: down}}
+  - {id: count, assert: {source: "ui:phone", query: elements, filter: {id: greet}, operator: count_equals, expected: 1}}
+"#;
+    let (_dir, p) = app_world("fake", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "swipe 80 25 20 25", "swipe 50 40 50 160"])
+    );
+}
+
+#[tokio::test]
+async fn swipe_and_scroll_reject_ambiguous_targets() {
+    for op in ["swipe", "scroll_to"] {
+        let steps = format!("
+  - {{id: launch, action: {{actor: phone, operation: launch_app}}}}
+  - {{id: move, action: {{actor: phone, operation: {op}, selector: {{id: greet}}, direction: down}}}}
+");
+        let (_dir, p) = app_world("fake-twin", &steps);
+        let (_tmp, _tx, r) = setup(&p);
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.status, Status::Error);
+        assert_eq!(rep.steps[1]["outcome"], "error");
+        assert!(rep.errors.iter().any(|e| e.contains("matches 2 elements")));
+        assert_eq!(rep.cleanup[0]["device"]["log"], json!(["launch"]));
+    }
+}
+
+#[tokio::test]
+async fn swipe_waits_for_a_missing_target_without_moving() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: absent, action: {actor: phone, operation: swipe, selector: {id: missing}, direction: left, timeout_ms: 100}}
+"#;
+    let (_dir, p) = app_world("fake", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Timeout);
+    assert_eq!(rep.steps[1]["outcome"], "timeout");
+    assert_eq!(rep.cleanup[0]["device"]["log"], json!(["launch"]));
+}
+
+#[tokio::test]
+async fn scroll_deadline_includes_settling() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: scroll, action: {actor: phone, operation: scroll_to, selector: {id: row-25}, direction: down, timeout_ms: 100}}
+"#;
+    let (_dir, p) = app_world("fake-list", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Timeout);
+    assert_eq!(rep.steps[1]["outcome"], "timeout");
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "swipe 50 160 50 40"])
+    );
+}
+
+#[tokio::test]
 async fn missing_elements_time_out_unless_expected() {
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}

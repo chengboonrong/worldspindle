@@ -1,6 +1,6 @@
 //! An existing AVD booted read-only on a free console port, so the AVD on disk
 //! never changes and parallel runs never share an instance.
-use super::{DeviceError as Error, Element, Frame, Result};
+use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
 use crate::android::{Android, AndroidError};
 use serde_json::{Value, json};
 use std::{cell::RefCell, net::TcpListener, path::Path, process::Stdio, time::Duration};
@@ -145,7 +145,7 @@ impl App {
         Ok(())
     }
 
-    pub async fn elements(&self) -> Result<Vec<Element>> {
+    pub async fn snapshot(&self) -> Result<Snapshot> {
         let xml = (self.android)
             .ui(&self.serial)
             .await
@@ -157,6 +157,20 @@ impl App {
         self.shell(&["input", "tap", &x.to_string(), &y.to_string()])
             .await
             .map(drop)
+    }
+
+    pub async fn swipe(&self, (x1, y1): (i64, i64), (x2, y2): (i64, i64)) -> Result<()> {
+        self.shell(&[
+            "input",
+            "swipe",
+            &x1.to_string(),
+            &y1.to_string(),
+            &x2.to_string(),
+            &y2.to_string(),
+            "500",
+        ])
+        .await
+        .map(drop)
     }
 
     pub async fn type_text(&self, text: &str) -> Result<()> {
@@ -269,7 +283,7 @@ pub(super) fn launcher(out: &str, package: &str) -> Result<String> {
 }
 
 /// UIAutomator nodes that carry a resource ID name or visible text.
-pub(super) fn parse(xml: &[u8]) -> Result<Vec<Element>> {
+pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
     let text = std::str::from_utf8(xml).map_err(|_| Error::Invalid("UI hierarchy"))?;
     let opts = roxmltree::ParsingOptions {
         nodes_limit: 50000,
@@ -277,8 +291,16 @@ pub(super) fn parse(xml: &[u8]) -> Result<Vec<Element>> {
     };
     let doc = roxmltree::Document::parse_with_options(text, opts)
         .map_err(|_| Error::Invalid("UI hierarchy"))?;
+    let mut nodes = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("node"))
+        .peekable();
+    let screen = nodes
+        .peek()
+        .and_then(|n| bounds(n.attribute("bounds")?))
+        .filter(|f| f.width > 0.0 && f.height > 0.0);
     let mut out = Vec::new();
-    for node in doc.descendants().filter(|n| n.has_tag_name("node")) {
+    for node in nodes {
         let attr = |k| node.attribute(k).filter(|v: &&str| !v.is_empty());
         let id = attr("resource-id").and_then(|r| Some(r.split_once(":id/")?.1.to_owned()));
         let text = attr("text").or(attr("content-desc")).map(str::to_owned);
@@ -294,7 +316,10 @@ pub(super) fn parse(xml: &[u8]) -> Result<Vec<Element>> {
             frame,
         });
     }
-    Ok(out)
+    Ok(Snapshot {
+        screen,
+        elements: out,
+    })
 }
 
 /// `[x1,y1][x2,y2]` in screen pixels.

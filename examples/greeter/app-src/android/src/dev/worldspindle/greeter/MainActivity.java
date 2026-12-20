@@ -5,6 +5,7 @@ import android.os.Bundle;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 /** Test fixture: type a name, press Greet, read the greeting. */
@@ -29,6 +30,15 @@ public class MainActivity extends Activity {
         root.addView(name);
         root.addView(greet);
         root.addView(greeting);
-        setContentView(root);
+        for (int i = 1; i <= 40; i++) {
+            TextView row = new TextView(this);
+            row.setId(getResources().getIdentifier("row-" + i, "id", getPackageName()));
+            row.setText("Row " + i);
+            row.setMinHeight(Math.round(48 * getResources().getDisplayMetrics().density));
+            root.addView(row);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(root);
+        setContentView(scroll);
     }
 }

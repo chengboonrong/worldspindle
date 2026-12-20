@@ -1,8 +1,9 @@
 //! An in-memory Greeter for runner tests. An `android-app` actor whose AVD name
 //! starts with `fake` boots one. `fake-noboot` fails to boot, `fake-twin` shows
-//! two `greet` buttons, `fake-stuck` never finishes shutting down, and
+//! two `greet` buttons, `fake-list` adds 30 scrollable rows,
+//! `fake-stuck` never finishes shutting down, and
 //! `fake-leak` is cancelled during boot and then fails to clean up.
-use super::{DeviceError as Error, Element, Frame, Result};
+use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 
@@ -26,6 +27,7 @@ struct State {
     focused: bool,
     name: String,
     greeting: String,
+    offset: i64,
     log: Vec<String>,
 }
 
@@ -70,10 +72,19 @@ impl Fake {
         s.log.push("launch".into());
         Ok(())
     }
-    pub fn elements(&self) -> Result<Vec<Element>> {
+    pub fn snapshot(&self) -> Snapshot {
+        let screen = Frame {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 200.0,
+        };
         let s = self.state.borrow();
         if !s.launched {
-            return Ok(vec![]);
+            return Snapshot {
+                screen: Some(screen),
+                elements: vec![],
+            };
         }
         let mut out = vec![
             element("name", &s.name, 0.0),
@@ -83,7 +94,26 @@ impl Fake {
         if self.kind == "fake-twin" {
             out.push(element("greet", "Greet", 60.0));
         }
-        Ok(out)
+        if self.kind == "fake-list" {
+            for i in 0..30 {
+                let y = (100 + 20 * i - s.offset) as f64;
+                let mut row = element(&format!("row-{i}"), &format!("Row {i}"), y);
+                row.frame.height = 20.0;
+                out.push(row);
+            }
+        }
+        Snapshot {
+            screen: Some(screen),
+            elements: out,
+        }
+    }
+    pub fn swipe(&self, (x1, y1): (i64, i64), (x2, y2): (i64, i64)) -> Result<()> {
+        self.log(format!("swipe {x1} {y1} {x2} {y2}"));
+        if self.kind == "fake-list" {
+            let mut s = self.state.borrow_mut();
+            s.offset = (s.offset + y1 - y2).clamp(0, 100 + 30 * 20 - 200);
+        }
+        Ok(())
     }
     pub fn tap(&self, x: i64, y: i64) -> Result<()> {
         self.log(format!("tap {x} {y}"));

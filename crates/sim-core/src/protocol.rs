@@ -783,6 +783,7 @@ mod tests {
             args: serde_json::from_str(PAY).unwrap(),
             selector: None,
             text: None,
+            direction: None,
             expect_outcome: Expected::default(),
         };
         let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

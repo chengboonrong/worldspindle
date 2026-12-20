@@ -61,7 +61,21 @@
           "type": "object"
         },
         "action": {
-          "type": "object"
+          "type": "object",
+          "properties": {
+            "operation": {
+              "anyOf": [
+                { "enum": ["submit_payment", "print_receipt", "launch_app", "tap", "type_text", "wait_for_element", "swipe", "scroll_to"] },
+                { "$ref": "#/$defs/variable" }
+              ]
+            },
+            "direction": {
+              "anyOf": [
+                { "enum": ["up", "down", "left", "right"] },
+                { "$ref": "#/$defs/variable" }
+              ]
+            }
+          }
         },
         "wait_for": {
           "type": "object"
@@ -79,6 +93,10 @@
       "additionalProperties": false,
       "minProperties": 2,
       "maxProperties": 2
+    },
+    "variable": {
+      "type": "string",
+      "pattern": "^\\$[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
     },
     "parallel": {
       "type": "object",

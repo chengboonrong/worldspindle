@@ -199,6 +199,9 @@ pub struct Action {
     /// `type_text` only.
     #[serde(default)]
     pub text: Option<String>,
+    /// Finger motion for `swipe`, content travel for `scroll_to`.
+    #[serde(default)]
+    pub direction: Option<Direction>,
     #[serde(default)]
     pub expect_outcome: Expected,
 }
@@ -230,11 +233,21 @@ pub enum Operation {
     Tap,
     TypeText,
     WaitForElement,
+    Swipe,
+    ScrollTo,
 }
 impl Operation {
     pub fn is_ui(self) -> bool {
         !matches!(self, Self::SubmitPayment | Self::PrintReceipt)
     }
+}
+#[derive(Debug, Deserialize, Serialize, Copy, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
 }
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

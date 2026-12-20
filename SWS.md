@@ -14,7 +14,7 @@ Versioned YAML validated in **two passes**:
 `sws_version`, `id`, `variables` (static typed map), `steps` (ordered list). Each step has a unique `id` and **exactly one** primitive key. No arbitrary code or shell evaluation.
 
 ## v0.1 Primitives
-- `action`: `{ actor, operation, selector?, timeout_ms?, args?, expect_outcome? }`
+- `action`: `{ actor, operation, selector?, text?, direction?, timeout_ms?, args?, expect_outcome? }`
   - `expect_outcome` defaults to `ok`. To test faulted calls without aborting the scenario, set `expect_outcome` to an expected non-ok outcome (e.g., `outcome_unknown`, `timeout`, `error`) or a list of allowed outcomes. If the actual outcome does not match `expect_outcome`, the step fails (or errors on infrastructure failure) and halts execution.
 - `wait_for`: `{ event, timeout_ms, filter? }`
   - **Cursor semantics**: The runner maintains a monotonic journal sequence cursor (`last_seen_seq`, initialized to `0` at run start). When `wait_for` executes, it evaluates matching events with `sequence > cursor` (Wait-From-Cursor) so events emitted by the preceding step before `wait_for` begins are never missed, and advances `cursor` to the matched event's `sequence` so stale earlier events cannot satisfy later `wait_for` steps.
@@ -37,10 +37,22 @@ Versioned YAML validated in **two passes**:
 - **Journal attribution**: events from an action step name the acting actor in `actor_id`. Other events name the world's only actor, or `null` when it has several. Engine events written by a step name it as `causation_id`. Run-level events leave it null, and so does `barrier.broken`, which names the halted branch instead.
 
 ## App actor operations ([ADR 0006](docs/adr/0006-app-actors.md))
-- `action` on an app actor takes one of `launch_app`, `tap`, `type_text` and `wait_for_element`, and no `args`. Payment operations stay with cashiers.
-  - `selector` is required except for `launch_app`, and has exactly one of `id` (an Android resource ID name or an iOS accessibility identifier) or `text` (visible text). It waits for exactly one matching element within `timeout_ms`. Several matches end the step with outcome `error`.
-  - `type_text` requires `text`, taps its element, then types. Typed and matched text uses letters, digits, space and `_.,@-`, up to 128 characters.
-  - `launch_app` stops a running instance first and ends when the app is in front.
+Only app actors accept UI operations. Payment and receipt operations stay with cashiers.
+
+| Operation | `selector` | `text` | `direction` | `args` |
+| --- | --- | --- | --- | --- |
+| `launch_app` | forbidden | forbidden | forbidden | forbidden |
+| `tap`, `wait_for_element` | required | forbidden | forbidden | forbidden |
+| `type_text` | required | required | forbidden | forbidden |
+| `swipe` | optional | forbidden | required | forbidden |
+| `scroll_to` | required | forbidden | required | forbidden |
+| `submit_payment`, `print_receipt` | forbidden | forbidden | forbidden | required |
+
+- `launch_app` stops a running instance first and ends when the app is in front.
+- A `selector` has exactly one of `id` (an Android resource ID name or an iOS accessibility identifier) or `text` (visible text). It waits for exactly one match within `timeout_ms`. Several matches end the step with outcome `error`, even if some are off-screen.
+- `type_text` taps its element, then types. Typed and matched text uses letters, digits, space and `_.,@-`, up to 128 characters.
+- `swipe` moves the **finger** `up`, `down`, `left` or `right` for 500 ms inside the selected element or, without a selector, the screen. Swiping up reveals content below.
+- `scroll_to` takes the same four directions for **travel through the content**, as in Maestro's `scrollUntilVisible`. To find a row further down, set `direction: down`. The finger moves up. The step succeeds when the single match's centre lies inside the screen frame. Otherwise it swipes on the screen, waits 500 ms and checks again. Two consecutive swipes that leave the entire element list unchanged signal the end of the content and yield `error`. One `timeout_ms` bounds the whole search.
 - `assert` with `source: ui:<actor>` and `query: elements` reads the device's accessibility tree when the step runs, within 30 seconds rather than the usual 2. Rows have `id`, `text`, `enabled` and `frame`.
 
 Deferred primitives: `branch`, `repeat`, `capture`, `checkpoint`.

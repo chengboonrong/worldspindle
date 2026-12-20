@@ -1,7 +1,7 @@
 //! A simulator created for one run with `xcrun simctl`, driven through idb's
 //! accessibility API, then deleted. idb starts one companion per simulator and
 //! leaves it running, so shutdown stops the companion for this UDID.
-use super::{DeviceError as Error, Element, Frame, Result};
+use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
 use crate::process::output;
 use serde_json::{Value, json};
 use std::{
@@ -133,7 +133,7 @@ impl App {
         // read the tree. Launch ends once it can, as `am start -W` does.
         let mut tries = 40;
         loop {
-            match self.elements().await {
+            match self.snapshot().await {
                 Ok(_) => return Ok(()),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) if tries == 0 => return Err(e),
@@ -143,7 +143,7 @@ impl App {
         }
     }
 
-    pub async fn elements(&self) -> Result<Vec<Element>> {
+    pub async fn snapshot(&self) -> Result<Snapshot> {
         parse(&self.idb(&["describe-all", "--json"], 4 * MIB).await?)
     }
 
@@ -151,6 +151,23 @@ impl App {
         self.idb(&["tap", &x.to_string(), &y.to_string()], SMALL)
             .await
             .map(drop)
+    }
+
+    pub async fn swipe(&self, (x1, y1): (i64, i64), (x2, y2): (i64, i64)) -> Result<()> {
+        self.idb(
+            &[
+                "swipe",
+                "--duration",
+                "0.5",
+                &x1.to_string(),
+                &y1.to_string(),
+                &x2.to_string(),
+                &y2.to_string(),
+            ],
+            SMALL,
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn type_text(&self, text: &str) -> Result<()> {
@@ -246,8 +263,13 @@ pub(super) fn runtime_of(list: &[u8], udid: &str) -> Option<String> {
 
 /// idb's `describe-all --json`: elements with an accessibility identifier or
 /// visible text. Frames are in points, as `idb ui tap` expects.
-pub(super) fn parse(json: &[u8]) -> Result<Vec<Element>> {
+pub(super) fn parse(json: &[u8]) -> Result<Snapshot> {
     let rows: Vec<Value> = serde_json::from_slice(json).map_err(|_| Error::Invalid("idb"))?;
+    let screen = rows
+        .iter()
+        .find(|row| row["type"] == "Application")
+        .and_then(frame)
+        .filter(|f| f.width > 0.0 && f.height > 0.0);
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let mut out = Vec::new();
     for row in &rows {
@@ -256,19 +278,25 @@ pub(super) fn parse(json: &[u8]) -> Result<Vec<Element>> {
         if id.is_none() && label.is_none() {
             continue;
         }
-        let f = &row["frame"];
-        let n = |k: &str| f[k].as_f64().ok_or(Error::Invalid("idb frame"));
         out.push(Element {
             id,
             text: label,
             enabled: row["enabled"].as_bool().unwrap_or(false),
-            frame: Frame {
-                x: n("x")?,
-                y: n("y")?,
-                width: n("width")?,
-                height: n("height")?,
-            },
+            frame: frame(row).ok_or(Error::Invalid("idb frame"))?,
         });
     }
-    Ok(out)
+    Ok(Snapshot {
+        screen,
+        elements: out,
+    })
+}
+
+fn frame(row: &Value) -> Option<Frame> {
+    let f = &row["frame"];
+    Some(Frame {
+        x: f["x"].as_f64()?,
+        y: f["y"].as_f64()?,
+        width: f["width"].as_f64()?,
+        height: f["height"].as_f64()?,
+    })
 }

@@ -19,3 +19,4 @@ resources: {}
 scenarios:
   - scenarios/greet.yaml
   - scenarios/greet_wrong_name_negative.yaml
+  - scenarios/scroll.yaml

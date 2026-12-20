@@ -1,7 +1,7 @@
 use crate::{
     Error, Report, Result, Status,
     adapters::*,
-    device::{Device, DeviceError},
+    device::{Device, DeviceError, Element},
     journal::{self, Cause, Journal},
     protocol,
 };
@@ -947,23 +947,34 @@ impl Ctx<'_> {
     ) -> Result<Status> {
         let _turn = self.queues[&a.actor].lock().await;
         let device = self.device(&a.actor);
-        let accepted = json!({"operation":a.operation,"selector":a.selector});
+        let mut accepted = json!({"operation":a.operation,"selector":a.selector});
+        if let Some(direction) = a.direction {
+            accepted["direction"] = json!(direction);
+        }
         (self.run.borrow_mut().journal).append(cause, "action.accepted", &a.actor.0, accepted)?;
         let done = async {
-            let target = match &a.selector {
-                Some(selector) => Some(find(&device, selector).await?),
-                None => None,
-            };
-            match (a.operation, target) {
-                (Operation::LaunchApp, _) => device.launch().await,
-                (Operation::Tap, Some(e)) => device.tap(e.center()).await,
-                (Operation::TypeText, Some(e)) => {
-                    device.tap(e.center()).await?;
-                    device
-                        .type_text(a.text.as_deref().unwrap_or_default())
-                        .await
+            match (a.operation, &a.selector, a.direction) {
+                (Operation::LaunchApp, _, _) => device.launch().await,
+                (Operation::Swipe, selector, Some(direction)) => {
+                    let frame = match selector {
+                        Some(s) => find(&device, s).await?.frame,
+                        None => device.snapshot().await?.screen()?,
+                    };
+                    let (from, to) = frame.swipe(direction);
+                    device.swipe(from, to).await
                 }
-                _ => Ok(()),
+                (Operation::ScrollTo, Some(s), Some(direction)) => {
+                    scroll_to(&device, s, direction).await
+                }
+                (Operation::Tap | Operation::TypeText, Some(s), _) => {
+                    device.tap(find(&device, s).await?.center()).await?;
+                    if let Some(text) = &a.text {
+                        device.type_text(text).await?;
+                    }
+                    Ok(())
+                }
+                (Operation::WaitForElement, Some(s), _) => find(&device, s).await.map(drop),
+                _ => unreachable!("validated UI action"),
             }
         };
         let result = match done.await {
@@ -971,7 +982,7 @@ impl Ctx<'_> {
             Err(DeviceError::Cancelled) => Outcome::Cancelled,
             Err(e) => {
                 let out = match e {
-                    DeviceError::Ambiguous(_) => Outcome::Error,
+                    DeviceError::Ambiguous(_) | DeviceError::NotFound => Outcome::Error,
                     _ => Outcome::RuntimeUnavailable,
                 };
                 if !a.expect_outcome.allows(out) {
@@ -995,21 +1006,53 @@ impl Ctx<'_> {
     }
 }
 
+fn unique<'a>(
+    elements: &'a [Element],
+    selector: &Selector,
+) -> crate::device::Result<Option<&'a Element>> {
+    let mut matches = elements.iter().filter(|e| e.matches(selector));
+    let first = matches.next();
+    match matches.count() {
+        0 => Ok(first),
+        n => Err(DeviceError::Ambiguous(n + 1)),
+    }
+}
+
 /// Polls until exactly one element matches. The caller's deadline bounds it.
-async fn find(
+async fn find(device: &Device, selector: &Selector) -> crate::device::Result<Element> {
+    loop {
+        if let Some(e) = unique(&device.elements().await?, selector)? {
+            return Ok(e.clone());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn scroll_to(
     device: &Device,
     selector: &Selector,
-) -> std::result::Result<crate::device::Element, DeviceError> {
+    direction: Direction,
+) -> crate::device::Result<()> {
+    let mut previous = None;
+    let mut unchanged = false;
     loop {
-        let mut found: Vec<_> = (device.elements().await?)
-            .into_iter()
-            .filter(|e| e.matches(selector))
-            .collect();
-        match found.len() {
-            1 => return Ok(found.remove(0)),
-            0 => tokio::time::sleep(Duration::from_millis(250)).await,
-            n => return Err(DeviceError::Ambiguous(n)),
+        let snapshot = device.snapshot().await?;
+        let screen = snapshot.screen()?;
+        if let Some(e) = unique(&snapshot.elements, selector)?
+            && screen.contains_center(e.frame)
+        {
+            return Ok(());
         }
+        let same = previous.as_ref() == Some(&snapshot.elements);
+        if same && unchanged {
+            return Err(DeviceError::NotFound);
+        }
+        unchanged = same;
+        previous = Some(snapshot.elements);
+        // Travel through content is opposite to finger motion.
+        let (from, to) = screen.swipe(direction);
+        device.swipe(to, from).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
