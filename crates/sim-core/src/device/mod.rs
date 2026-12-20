@@ -214,7 +214,6 @@ impl Device {
     }
     /// The device's log for this run, oldest line first, for the evidence the
     /// runner keeps before teardown. Bounded by the platform method.
-    #[allow(dead_code)] // Removed when the runner keeps device logs.
     pub async fn logs(&self) -> Result<Vec<u8>> {
         match self {
             Self::Android(d) => d.logs().await,

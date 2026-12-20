@@ -224,6 +224,73 @@ fn ios_runtime_lookup_and_udid_shape() {
 }
 
 #[test]
+fn ios_logs_filter_one_process_since_boot() {
+    let udid = "4E03B7C0-6791-4AF2-BE66-A2B3059328FF";
+    let elapsed = std::time::Duration::from_millis(12_900);
+    assert_eq!(
+        ios::log_args(udid, "Greeter Beta-2.0_rc", elapsed).unwrap(),
+        [
+            "spawn",
+            udid,
+            "log",
+            "show",
+            "--style",
+            "compact",
+            "--info",
+            "--debug",
+            "--last",
+            "17s",
+            "--predicate",
+            r#"process == "Greeter Beta-2.0_rc""#,
+        ]
+    );
+}
+
+#[test]
+fn ios_executable_is_safe_for_a_quoted_predicate() {
+    let udid = "4E03B7C0-6791-4AF2-BE66-A2B3059328FF";
+    for name in ["A", "Greeter Beta-2.0_rc", &"a".repeat(64)] {
+        assert_eq!(ios::parse_executable(name.as_bytes()).unwrap(), name);
+        ios::log_args(udid, name, std::time::Duration::ZERO).unwrap();
+    }
+    for bad in [
+        "",
+        &"a".repeat(65),
+        "a\"b",
+        "a\\b",
+        "a'b",
+        "a/b",
+        "a\tb",
+        "a\nb",
+        "é",
+    ] {
+        assert!(
+            matches!(
+                ios::parse_executable(bad.as_bytes()),
+                Err(DeviceError::Invalid("CFBundleExecutable"))
+            ),
+            "{bad:?}"
+        );
+        assert!(
+            matches!(
+                ios::log_args(udid, bad, std::time::Duration::ZERO),
+                Err(DeviceError::Invalid("CFBundleExecutable"))
+            ),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn ios_plutil_output_loses_only_the_final_newline() {
+    assert_eq!(ios::parse_executable(b"Greeter\n").unwrap(), "Greeter");
+    assert_eq!(ios::parse_executable(b" My App \n").unwrap(), " My App ");
+    for bad in [b"".as_slice(), b"\n", b"Greeter\n\n", b"\xff\n"] {
+        assert!(ios::parse_executable(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn selectors_match_one_field_exactly() {
     let rows = android::parse(UI.as_bytes()).unwrap().elements;
     let id = |s: &str| Selector {

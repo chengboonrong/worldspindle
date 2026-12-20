@@ -251,15 +251,14 @@ impl Runner {
         )?;
         Ok(self.report)
     }
-    /// Keeps each device's final screen and UI tree unless the run was
+    /// Keeps each device's final screen, UI tree and log unless the run was
     /// cancelled, then shuts devices down in reverse boot order.
     async fn release_devices(&mut self, devices: Devices) {
-        let scratch = self.report.directory.clone();
         for (id, device) in devices.iter().rev() {
             if !*self.cancel.borrow() {
                 let evidence = async {
                     let rows = elements(device).await?;
-                    let png = device.screenshot(&scratch).await?;
+                    let png = device.screenshot(&self.report.directory).await?;
                     Ok::<_, DeviceError>((rows, png))
                 };
                 match evidence.await {
@@ -269,11 +268,8 @@ impl Runner {
                             (format!("{id}-screen.png"), png),
                             (format!("{id}-ui.json"), ui),
                         ] {
-                            match fs::write(scratch.join(&name), &bytes) {
-                                Ok(()) => {
-                                    self.report.artifacts.insert(name, sha256(&bytes));
-                                }
-                                Err(e) => self.error(e),
+                            if let Err(e) = self.write_device_artifact(name, &bytes) {
+                                self.error(e);
                             }
                         }
                         self.report
@@ -281,6 +277,12 @@ impl Runner {
                             .insert(id.0.clone(), json!({"elements":rows}));
                     }
                     Err(e) => self.error(format!("{id} evidence: {e}")),
+                }
+                let logs = device.logs().await.map_err(std::io::Error::other);
+                if let Err(e) = logs.and_then(|bytes| {
+                    self.write_device_artifact(format!("{id}-device.log"), &bytes)
+                }) {
+                    self.error(format!("{id} logs: {e}"));
                 }
             }
             let result = device.shutdown().await;
@@ -298,6 +300,11 @@ impl Runner {
                 self.error(e)
             }
         }
+    }
+    fn write_device_artifact(&mut self, name: String, bytes: &[u8]) -> std::io::Result<()> {
+        fs::write(self.report.directory.join(&name), bytes)?;
+        self.report.artifacts.insert(name, sha256(bytes));
+        Ok(())
     }
     fn error(&mut self, e: impl ToString) {
         self.report.status = Status::Error;

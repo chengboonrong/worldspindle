@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     env,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{process::Command, sync::watch};
 
@@ -26,6 +26,8 @@ pub(crate) struct App {
     idb: PathBuf,
     udid: String,
     bundle_id: String,
+    executable: String,
+    boot_started: Instant,
     cancel: watch::Receiver<bool>,
 }
 
@@ -42,6 +44,23 @@ impl App {
         let path = env::var_os("PATH").unwrap_or_default();
         let idb = on_path("idb", &path)?;
         on_path("idb_companion", &path)?;
+        let mut plist = Command::new("/usr/bin/plutil");
+        plist
+            .args([
+                "-extract",
+                "CFBundleExecutable",
+                "raw",
+                "-expect",
+                "string",
+                "-o",
+                "-",
+                "--",
+            ])
+            .arg(app.join("Info.plist"));
+        let out = output(plist, SMALL, Duration::from_secs(10), Some(cancel.clone()))
+            .await
+            .map_err(Error::tool("plutil CFBundleExecutable"))?;
+        let executable = parse_executable(&out)?.to_owned();
         let mut args = vec!["create", name, &spec.device_type];
         args.extend(spec.runtime.as_deref());
         // Not cancellable: a create killed midway may still finish in
@@ -57,6 +76,8 @@ impl App {
             idb,
             udid,
             bundle_id: spec.bundle_id.clone(),
+            executable,
+            boot_started: Instant::now(),
             cancel,
         };
         match app_handle.prepare(spec, app).await {
@@ -163,9 +184,21 @@ impl App {
         .map(drop)
     }
 
-    /// Stub for the device-logs slice; replaced by the iOS implementation.
     pub async fn logs(&self) -> Result<Vec<u8>> {
-        Err(Error::Invalid("ios logs not implemented"))
+        let mut cmd = simctl_command();
+        cmd.args(log_args(
+            &self.udid,
+            &self.executable,
+            self.boot_started.elapsed(),
+        )?);
+        output(
+            cmd,
+            8 * MIB,
+            Duration::from_secs(60),
+            Some(self.cancel.clone()),
+        )
+        .await
+        .map_err(Error::tool("simctl spawn log show"))
     }
 
     pub async fn clear_text(&self, n: usize) -> Result<()> {
@@ -242,14 +275,59 @@ impl App {
     }
 }
 
+fn simctl_command() -> Command {
+    let mut cmd = Command::new("/usr/bin/xcrun");
+    cmd.arg("simctl");
+    cmd
+}
+
 async fn simctl(
     args: &[&str],
     deadline: Duration,
     cancel: Option<watch::Receiver<bool>>,
 ) -> std::result::Result<Vec<u8>, crate::process::ProcError> {
-    let mut cmd = Command::new("/usr/bin/xcrun");
-    cmd.arg("simctl").args(args);
+    let mut cmd = simctl_command();
+    cmd.args(args);
     output(cmd, 4 * MIB, deadline, cancel).await
+}
+
+fn validate_executable(name: &str) -> Result<()> {
+    if !(1..=64).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_- .".contains(&b))
+    {
+        return Err(Error::Invalid("CFBundleExecutable"));
+    }
+    Ok(())
+}
+
+pub(super) fn parse_executable(out: &[u8]) -> Result<&str> {
+    // Strip only plutil's newline. Spaces are part of the process name.
+    let name = std::str::from_utf8(out.strip_suffix(b"\n").unwrap_or(out))
+        .map_err(|_| Error::Invalid("CFBundleExecutable"))?;
+    validate_executable(name)?;
+    Ok(name)
+}
+
+pub(super) fn log_args(udid: &str, executable: &str, elapsed: Duration) -> Result<Vec<String>> {
+    validate_executable(executable)?;
+    // Allow for rounding down to seconds and starting simctl.
+    let seconds = elapsed.as_secs().saturating_add(5);
+    Ok(vec![
+        "spawn".into(),
+        udid.into(),
+        "log".into(),
+        "show".into(),
+        "--style".into(),
+        "compact".into(),
+        "--info".into(),
+        "--debug".into(),
+        "--last".into(),
+        format!("{seconds}s"),
+        "--predicate".into(),
+        format!(r#"process == "{executable}""#),
+    ])
 }
 
 pub(super) fn udid_ok(s: &str) -> bool {

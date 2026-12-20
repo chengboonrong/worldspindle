@@ -82,11 +82,8 @@ async fn stale_receipt_cannot_satisfy_second_wait() {
     assert_eq!(rep.steps[5]["status"], "PASS");
     assert_eq!(rep.cleanup.len(), 3);
 }
-#[tokio::test]
-async fn cancellation_during_wait_restores_fault() {
-    let mut p = package();
-    steps(&mut p).insert(1, wait("never", 5000));
-    let (_tmp, tx, r) = setup(&p);
+async fn cancel_during_wait(p: &Package) -> (TempDir, Report) {
+    let (tmp, tx, r) = setup(p);
     let dir = r.report.directory.clone();
     let trigger = async move {
         let db = Connection::open(dir.join("events.sqlite")).unwrap();
@@ -103,7 +100,13 @@ async fn cancellation_during_wait_restores_fault() {
         r.drive(&p.scenarios[CASE]),
         tokio::time::timeout(Duration::from_secs(2), trigger)
     );
-    let rep = report.unwrap();
+    (tmp, report.unwrap())
+}
+#[tokio::test]
+async fn cancellation_during_wait_restores_fault() {
+    let mut p = package();
+    steps(&mut p).insert(1, wait("never", 5000));
+    let (_tmp, rep) = cancel_during_wait(&p).await;
     assert_eq!(rep.status, Status::Cancelled);
     assert_eq!(rep.faults[1]["automatic"], true);
     assert_eq!(rep.faults[1]["verified"], true);
@@ -784,13 +787,18 @@ async fn app_actor_drives_the_ui_and_asserts_from_its_tree() {
         rep.observations["phone"]["elements"][2]["text"],
         "Hello, Ada"
     );
-    for name in ["phone-screen.png", "phone-ui.json"] {
-        let bytes = fs::read(rep.directory.join(name)).unwrap();
-        assert_eq!(rep.artifacts[name], sha256(&bytes));
-    }
+    assert_eq!(
+        fs::read(rep.directory.join("phone-device.log")).unwrap(),
+        b"launch\ntap 50 5\ntype Ada\ntap 50 25\n"
+    );
     let lock: Value =
         serde_json::from_slice(&fs::read(rep.directory.join("run.lock.json")).unwrap()).unwrap();
     assert_eq!(lock["manifest"]["runtimes"]["phone"]["platform"], "fake");
+    for name in ["phone-screen.png", "phone-ui.json", "phone-device.log"] {
+        let bytes = fs::read(rep.directory.join(name)).unwrap();
+        assert_eq!(rep.artifacts[name], sha256(&bytes));
+        assert_eq!(lock["artifacts"][name], rep.artifacts[name]);
+    }
     let ev = events(&rep);
     let accepted: Vec<_> = ev
         .iter()
@@ -805,6 +813,54 @@ async fn app_actor_drives_the_ui_and_asserts_from_its_tree() {
         kinds[kinds.len() - 2..],
         ["cleanup.completed", "run.finished"]
     );
+}
+
+#[tokio::test]
+async fn device_log_failure_keeps_screen_and_ui_and_still_shuts_down() {
+    let (_dir, p) = app_world("fake-nolog", GREET);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert!(rep.errors.iter().any(|e| e.starts_with("phone logs: ")));
+    assert!(!rep.directory.join("phone-device.log").exists());
+    assert!(!rep.artifacts.contains_key("phone-device.log"));
+    for name in ["phone-screen.png", "phone-ui.json"] {
+        let bytes = fs::read(rep.directory.join(name)).unwrap();
+        assert_eq!(rep.artifacts[name], sha256(&bytes));
+    }
+    assert_eq!(rep.cleanup[0]["ok"], true);
+}
+
+#[tokio::test]
+async fn failed_device_artifact_write_keeps_the_other_artifacts() {
+    let (_dir, p) = app_world("fake", GREET);
+    let names = ["phone-screen.png", "phone-ui.json", "phone-device.log"];
+    for blocked in names {
+        let (_tmp, _tx, r) = setup(&p);
+        fs::create_dir(r.report.directory.join(blocked)).unwrap();
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.status, Status::Error);
+        assert!(!rep.artifacts.contains_key(blocked));
+        if blocked == "phone-device.log" {
+            assert!(rep.errors.iter().any(|e| e.starts_with("phone logs: ")));
+        }
+        for name in names.into_iter().filter(|&name| name != blocked) {
+            let bytes = fs::read(rep.directory.join(name)).unwrap();
+            assert_eq!(rep.artifacts[name], sha256(&bytes));
+        }
+        assert_eq!(rep.cleanup[0]["ok"], true);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_skips_device_log_after_launch() {
+    let (_dir, mut p) = app_world("fake", GREET);
+    steps(&mut p).push(wait("never", 5000));
+    let (_tmp, rep) = cancel_during_wait(&p).await;
+    assert_eq!(rep.status, Status::Cancelled);
+    assert_eq!(rep.cleanup[0]["device"]["log"][0], "launch");
+    assert!(!rep.directory.join("phone-device.log").exists());
+    assert!(!rep.artifacts.contains_key("phone-device.log"));
 }
 
 #[tokio::test]
