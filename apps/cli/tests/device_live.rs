@@ -175,7 +175,13 @@ fn no_simulator_left(report: &Value) {
 #[ignore = "needs macOS, Xcode and idb"]
 fn ios_greeter_end_to_end() {
     let pkg = package("ios", "Greeter.app");
-    for scenario in ["greet", "scroll", "clear"] {
+    for scenario in [
+        "greet",
+        "scroll",
+        "clear",
+        "permission_preset",
+        "permission_dialog_ios",
+    ] {
         let (code, report) = run(pkg.path(), "world-ios.yaml", scenario);
         assert_eq!(code, 0, "{}", summary(&report));
         check_pass(&report, &["phone"]);
@@ -192,7 +198,14 @@ fn ios_greeter_end_to_end() {
 #[ignore = "needs ANDROID_HOME, an AVD and hardware acceleration"]
 fn android_greeter_end_to_end() {
     let pkg = package("android", "greeter.apk");
-    for scenario in ["greet", "scroll", "clear", "back"] {
+    for scenario in [
+        "greet",
+        "scroll",
+        "clear",
+        "back",
+        "permission_preset",
+        "permission_dialog_android",
+    ] {
         let (code, report) = run(pkg.path(), "world-android.yaml", scenario);
         assert_eq!(code, 0, "{}", summary(&report));
         check_pass(&report, &["phone"]);

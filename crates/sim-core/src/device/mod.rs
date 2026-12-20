@@ -11,8 +11,9 @@ mod tests;
 use crate::process::ProcError;
 use serde::Serialize;
 use serde_json::Value;
-use sim_spec::{Actor, ActorId, Direction, Selector};
+use sim_spec::{Actor, ActorId, Direction, Grant, Permission, Selector};
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -174,6 +175,15 @@ impl Device {
                 Ok((Self::Ios(app), info))
             }
             Actor::SyntheticCashier(_) => unreachable!("cashiers are registry adapters"),
+        }
+    }
+    /// Sets permissions before a launch, so no dialog asks for them.
+    pub async fn permit(&self, permissions: &BTreeMap<Permission, Grant>) -> Result<()> {
+        match self {
+            Self::Android(d) => d.permit(permissions).await,
+            Self::Ios(d) => d.permit(permissions).await,
+            #[cfg(test)]
+            Self::Fake(d) => d.permit(permissions),
         }
     }
     /// Starts the app fresh, stopping a running instance first.

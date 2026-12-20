@@ -971,10 +971,18 @@ impl Ctx<'_> {
         if let Some(direction) = a.direction {
             accepted["direction"] = json!(direction);
         }
+        if let Some(permissions) = &a.permissions {
+            accepted["permissions"] = json!(permissions);
+        }
         (self.run.borrow_mut().journal).append(cause, "action.accepted", &a.actor.0, accepted)?;
         let done = async {
             match (a.operation, &a.selector, a.direction) {
-                (Operation::LaunchApp, _, _) => device.launch().await,
+                (Operation::LaunchApp, _, _) => {
+                    if let Some(permissions) = &a.permissions {
+                        device.permit(permissions).await?;
+                    }
+                    device.launch().await
+                }
                 (Operation::PressBack, _, _) => device.press_back().await,
                 (Operation::Swipe, selector, Some(direction)) => {
                     let frame = match selector {

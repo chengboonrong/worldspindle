@@ -784,6 +784,7 @@ mod tests {
             selector: None,
             text: None,
             direction: None,
+            permissions: None,
             expect_outcome: Expected::default(),
         };
         let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))

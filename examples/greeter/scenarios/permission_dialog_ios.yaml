@@ -1,0 +1,23 @@
+sws_version: "0.1.0"
+id: permission_dialog_ios
+# `ask` resets location, so pressing Locate shows the system dialog. Its
+# buttons are tapped like any element; their labels differ by platform.
+steps:
+  - id: launch_first
+    action: {actor: phone, operation: launch_app, permissions: {location: ask}, timeout_ms: 60000}
+  - id: locate_first
+    action: {actor: phone, operation: tap, selector: {id: locate}, timeout_ms: 20000}
+  - id: allow
+    action: {actor: phone, operation: tap, selector: {text: Allow While Using App}, timeout_ms: 20000}
+  - id: allowed
+    action: {actor: phone, operation: wait_for_element, selector: {text: Location allowed}, timeout_ms: 20000}
+  - id: launch_again
+    action: {actor: phone, operation: launch_app, permissions: {location: ask}, timeout_ms: 60000}
+  - id: locate_again
+    action: {actor: phone, operation: tap, selector: {id: locate}, timeout_ms: 20000}
+  - id: deny
+    action: {actor: phone, operation: tap, selector: {text: "Don’t Allow"}, timeout_ms: 20000}
+  - id: denied
+    action: {actor: phone, operation: wait_for_element, selector: {text: Location denied}, timeout_ms: 20000}
+  - id: denied_shown
+    assert: {source: "ui:phone", query: elements, filter: {id: location}, field: text, operator: equals, expected: Location denied}
