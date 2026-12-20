@@ -1,0 +1,18 @@
+sws_version: "0.1.0"
+id: scroll
+steps:
+  - id: launch
+    action: {actor: phone, operation: launch_app, timeout_ms: 60000}
+  - id: last_row
+    action: {actor: phone, operation: scroll_to, selector: {id: row-40}, direction: down, timeout_ms: 30000}
+  # A run needs an assertion. The tree may list off-screen rows, so the
+  # scroll_to outcome above is what shows row 40 reached the screen.
+  - id: one_last_row
+    assert: {source: "ui:phone", query: elements, filter: {id: row-40}, operator: count_equals, expected: 1}
+  - id: swipe_down
+    action: {actor: phone, operation: swipe, direction: down, timeout_ms: 10000}
+  # On an iPhone one swipe leaves the name field off-screen, so this scroll swipes.
+  - id: back_to_name
+    action: {actor: phone, operation: scroll_to, selector: {id: name}, direction: up, timeout_ms: 30000}
+  - id: missing_row
+    action: {actor: phone, operation: scroll_to, selector: {id: row-99}, direction: down, timeout_ms: 30000, expect_outcome: error}

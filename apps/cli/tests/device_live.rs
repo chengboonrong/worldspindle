@@ -1,6 +1,6 @@
 //! Live app-actor runs on real runtimes. Ignored by default; see docs/DEVICES.md.
 //! Each test copies examples/greeter to a temporary package, builds the fixture
-//! app from source, runs the passing and the failing scenario, and checks that
+//! app from source, runs the scenarios, and checks that
 //! the device was released.
 //!
 //! - `ios_*` needs macOS, Xcode and idb. `WORLDSPINDLE_IOS_DEVICE` overrides the
@@ -143,10 +143,12 @@ fn no_simulator_left(report: &Value) {
 #[ignore = "needs macOS, Xcode and idb"]
 fn ios_greeter_end_to_end() {
     let pkg = package("ios", "Greeter.app");
-    let (code, report) = run(pkg.path(), "world-ios.yaml", "greet");
-    assert_eq!(code, 0, "{}", summary(&report));
-    check_pass(&report, &["phone"]);
-    no_simulator_left(&report);
+    for scenario in ["greet", "scroll"] {
+        let (code, report) = run(pkg.path(), "world-ios.yaml", scenario);
+        assert_eq!(code, 0, "{}", summary(&report));
+        check_pass(&report, &["phone"]);
+        no_simulator_left(&report);
+    }
     let (code, report) = run(pkg.path(), "world-ios.yaml", "greet_wrong_name_negative");
     assert_eq!(code, 1, "the negative scenario must fail");
     assert_eq!(report["assertions"][0]["actual"], "Hello, Ada");
@@ -158,12 +160,12 @@ fn ios_greeter_end_to_end() {
 #[ignore = "needs ANDROID_HOME, an AVD and hardware acceleration"]
 fn android_greeter_end_to_end() {
     let pkg = package("android", "greeter.apk");
-    let (code, report) = run(pkg.path(), "world-android.yaml", "greet");
-    assert_eq!(code, 0, "{}", summary(&report));
-    check_pass(&report, &["phone"]);
-    let serial = report["manifest"]["runtimes"]["phone"]["serial"]
-        .as_str()
-        .unwrap();
+    for scenario in ["greet", "scroll"] {
+        let (code, report) = run(pkg.path(), "world-android.yaml", scenario);
+        assert_eq!(code, 0, "{}", summary(&report));
+        check_pass(&report, &["phone"]);
+        no_emulator_left(&report);
+    }
     let (code, report) = run(
         pkg.path(),
         "world-android.yaml",
@@ -172,6 +174,13 @@ fn android_greeter_end_to_end() {
     assert_eq!(code, 1, "the negative scenario must fail");
     assert_eq!(report["assertions"][0]["actual"], "Hello, Ada");
     check_released(&report);
+    no_emulator_left(&report);
+}
+
+fn no_emulator_left(report: &Value) {
+    let serial = report["manifest"]["runtimes"]["phone"]["serial"]
+        .as_str()
+        .unwrap();
     let adb = PathBuf::from(env::var_os("ANDROID_HOME").expect("ANDROID_HOME"))
         .join("platform-tools/adb");
     let devices = Command::new(adb).arg("devices").output().unwrap();

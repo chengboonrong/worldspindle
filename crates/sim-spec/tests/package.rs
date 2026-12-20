@@ -507,6 +507,74 @@ fn invalid_ui_steps() {
 }
 
 #[test]
+fn swipe_and_scroll_steps() {
+    let case = r#"sws_version: "0.1.0"
+id: case
+variables: {travel: down}
+steps:
+  - {id: screen, action: {actor: droid, operation: swipe, direction: up}}
+  - {id: carousel, action: {actor: iphone, operation: swipe, direction: left, selector: {id: carousel}}}
+  - {id: scroll, action: {actor: droid, operation: scroll_to, selector: {id: row-40}, direction: $travel}}
+"#;
+    app_package(APP_WORLD, case).unwrap();
+}
+
+#[test]
+fn invalid_swipe_and_scroll_steps() {
+    for (action, reason) in [
+        ("swipe", "direction is required"),
+        ("swipe, direction: diagonal", "/action/direction"),
+        ("launch_app, direction: up", "direction is only for"),
+        (
+            "tap, selector: {id: x}, direction: up",
+            "direction is only for",
+        ),
+        (
+            "type_text, selector: {id: x}, text: Ada, direction: up",
+            "direction is only for",
+        ),
+        (
+            "wait_for_element, selector: {id: x}, direction: up",
+            "direction is only for",
+        ),
+        ("scroll_to, direction: down", "invalid selector"),
+        ("scroll_to, selector: {id: x}", "direction is required"),
+        (
+            "scroll_to, selector: {id: x}, direction: down, text: Ada",
+            "invalid text",
+        ),
+        ("swipe, direction: up, text: Ada", "invalid text"),
+        ("swipe, direction: up, selector: {}", "invalid selector"),
+        (
+            "swipe, direction: up, args: {order_id: o, amount_minor: 1, currency: MYR}",
+            "do not take args",
+        ),
+    ] {
+        let case = APP_CASE.replace("operation: launch_app", &format!("operation: {action}"));
+        let err = app_package(APP_WORLD, &case).unwrap_err().to_string();
+        assert!(err.contains(reason), "{action}: {err}");
+    }
+    // The schema sees only `$travel`; the typed pass rejects what it resolves to.
+    let case = APP_CASE
+        .replace("{who: Ada}", "{who: Ada, travel: diagonal}")
+        .replace(
+            "operation: launch_app",
+            "operation: swipe, direction: $travel",
+        );
+    let err = app_package(APP_WORLD, &case).unwrap_err().to_string();
+    assert!(err.contains("diagonal"), "{err}");
+    let case = CASE.replace(
+        "operation: submit_payment",
+        "operation: submit_payment\n      direction: up",
+    );
+    let err = validate(WORLD, &case).unwrap_err().to_string();
+    assert!(
+        err.contains("selector, text and direction are for UI operations"),
+        "{err}"
+    );
+}
+
+#[test]
 fn ui_and_payment_operations_stay_with_their_actor_kinds() {
     // A restaurant world with an app actor next to the cashier. Each added step
     // is valid in every respect except the actor kind it targets.
@@ -531,6 +599,8 @@ fn ui_and_payment_operations_stay_with_their_actor_kinds() {
     for extra in [
         "  - {id: x1, action: {actor: cashier, operation: tap, selector: {id: x}}}",
         "  - {id: x2, action: {actor: cashier, operation: launch_app}}",
+        "  - {id: x5, action: {actor: cashier, operation: swipe, direction: left}}",
+        "  - {id: x6, action: {actor: cashier, operation: scroll_to, direction: down, selector: {id: x}}}",
         "  - {id: x3, action: {actor: phone, operation: print_receipt, args: {order_id: ORD-1, amount_minor: 1, currency: MYR}}}",
         "  - {id: x4, assert: {source: \"ui:cashier\", query: elements, operator: count_equals, expected: 1}}",
     ] {

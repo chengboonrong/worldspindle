@@ -10,8 +10,63 @@ const UI: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 </hierarchy>"#;
 
 #[test]
+fn swipe_endpoints_follow_the_finger() {
+    let frame = Frame {
+        x: 11.0,
+        y: 23.0,
+        width: 103.0,
+        height: 207.0,
+    };
+    assert_eq!(frame.swipe(Direction::Up), ((63, 189), (63, 64)));
+    assert_eq!(frame.swipe(Direction::Down), ((63, 64), (63, 189)));
+    assert_eq!(frame.swipe(Direction::Left), ((93, 127), (32, 127)));
+    assert_eq!(frame.swipe(Direction::Right), ((32, 127), (93, 127)));
+}
+
+#[test]
+fn visibility_depends_on_the_unrounded_center() {
+    let screen = Frame {
+        x: 10.0,
+        y: 20.0,
+        width: 100.0,
+        height: 200.0,
+    };
+    let row = Frame {
+        x: 10.0,
+        y: 209.9,
+        width: 100.0,
+        height: 20.0,
+    };
+    assert!(screen.contains_center(row));
+    assert!(!screen.contains_center(Frame { y: 210.0, ..row }));
+    assert!(!screen.contains_center(Frame { x: -41.0, ..row }));
+}
+
+#[test]
+fn android_screen_uses_the_first_node() {
+    let screen = android::parse(UI.as_bytes()).unwrap().screen.unwrap();
+    assert_eq!(
+        screen,
+        Frame {
+            x: 0.0,
+            y: 0.0,
+            width: 1080.0,
+            height: 2400.0
+        }
+    );
+    for bad in [
+        "<hierarchy/>".to_owned(),
+        UI.replace("[0,0][1080,2400]", "invalid"),
+        UI.replace("[0,0][1080,2400]", "[0,0][0,2400]"),
+    ] {
+        let snapshot = android::parse(bad.as_bytes()).unwrap();
+        assert_eq!(snapshot.screen, None);
+    }
+}
+
+#[test]
 fn android_nodes_normalize_ids_text_and_bounds() {
-    let rows = android::parse(UI.as_bytes()).unwrap();
+    let rows = android::parse(UI.as_bytes()).unwrap().elements;
     assert_eq!(rows.len(), 3, "the unnamed root is skipped");
     assert_eq!(rows[0].id.as_deref(), Some("name"));
     assert_eq!(rows[0].text.as_deref(), Some("Ada"));
@@ -53,6 +108,31 @@ fn android_launcher_must_be_a_plain_component_of_the_package() {
 }
 
 #[test]
+fn ios_screen_comes_from_the_application_frame() {
+    let json = br#"[{"type":"Other"},{"type":"Application","frame":{"x":0,"y":0,"width":402,"height":874}}]"#;
+    let snapshot = ios::parse(json).unwrap();
+    assert!(snapshot.elements.is_empty());
+    assert_eq!(
+        snapshot.screen.unwrap(),
+        Frame {
+            x: 0.0,
+            y: 0.0,
+            width: 402.0,
+            height: 874.0
+        }
+    );
+    for bad in [
+        r#"[{"type":"Other","frame":{"x":0,"y":0,"width":402,"height":874}}]"#,
+        r#"[{"type":"Application"}]"#,
+        r#"[{"type":"Application","frame":{"x":0,"y":0,"width":402,"height":0}}]"#,
+    ] {
+        // Elements still parse, so taps and waits keep polling.
+        let snapshot = ios::parse(bad.as_bytes()).unwrap();
+        assert_eq!(snapshot.screen, None);
+    }
+}
+
+#[test]
 fn ios_elements_prefer_value_then_label() {
     let json = br#"[
       {"type":"Application","AXLabel":"Greeter","AXValue":null,"AXUniqueId":null,"enabled":true,"frame":{"x":0,"y":0,"width":402,"height":874}},
@@ -60,13 +140,19 @@ fn ios_elements_prefer_value_then_label() {
       {"type":"Button","AXLabel":"Greet","AXValue":null,"AXUniqueId":"greet","enabled":true,"frame":{"x":179.6,"y":451,"width":42.6,"height":20.3}},
       {"type":"Other","AXLabel":"","AXValue":"","AXUniqueId":"","enabled":true,"frame":{"x":0,"y":0,"width":1,"height":1}}
     ]"#;
-    let rows = ios::parse(json).unwrap();
+    let rows = ios::parse(json).unwrap().elements;
     assert_eq!(rows.len(), 3, "elements without id or text are skipped");
     assert_eq!(rows[1].text.as_deref(), Some("Ada"));
     assert_eq!(rows[2].text.as_deref(), Some("Greet"));
     assert_eq!(rows[2].center(), (201, 461));
-    let missing_frame = br#"[{"AXUniqueId":"x","frame":{"x":0,"y":0}}]"#;
-    assert!(ios::parse(missing_frame).is_err());
+    let missing_frame = br#"[
+      {"type":"Application","frame":{"x":0,"y":0,"width":402,"height":874}},
+      {"AXUniqueId":"x","frame":{"x":0,"y":0}}
+    ]"#;
+    assert!(matches!(
+        ios::parse(missing_frame),
+        Err(DeviceError::Invalid("idb frame"))
+    ));
     assert!(ios::parse(b"{}").is_err());
 }
 
@@ -95,7 +181,7 @@ fn ios_runtime_lookup_and_udid_shape() {
 
 #[test]
 fn selectors_match_one_field_exactly() {
-    let rows = android::parse(UI.as_bytes()).unwrap();
+    let rows = android::parse(UI.as_bytes()).unwrap().elements;
     let id = |s: &str| Selector {
         id: Some(s.into()),
         text: None,

@@ -154,3 +154,31 @@ An independent read-only review found no shell injection path, no runner borrow 
 Following its open questions, `simctl create` is no longer cancellable, because a create killed midway may still finish. Typed text, packages and bundle IDs may not start with `-`, which a tool would read as an option. iOS boot uses one `bootstatus -b` call within `boot_timeout_ms`. Install and Android preparation after boot have their own limits. Not addressed: whether CoreSimulatorService finishes a create whose client timed out after 60 seconds, and whether a force-killed Android launcher leaves QEMU running. The ADB check above catches the second case as a quarantined cleanup.
 
 Not covered: live Android runs on this host, the `world-both.yaml` scenario for the same reason, hosted CI for app actors (removed), Windows and Linux hosts for iOS (unsupported), physical devices, scrolling, clearing text, system dialogs, device logs, cancellation during a live boot, and apps other than the fixture. cargo-deny is not installed locally, and no Rust dependencies were added.
+
+# MVP · Scroll and swipe for app actors · 20 December 2026
+
+Codex (`gpt-6.3-astra`) implemented the change from a written spec, at the owner's request. Claude read the diff, ran every check below, and fixed the review findings.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 87 passed, 0 failed, 4 ignored (live device tests) |
+| `ios_greeter_end_to_end` on a local iPhone simulator | Passed 4 times. The last run had all three scenarios: `greet` PASS, `scroll` PASS, the negative scenario FAIL as expected. No simulator or idb companion was left behind |
+| Android Greeter APK build (`app-src/android/build.sh`) | Built; the resource table lists all 40 row IDs |
+
+Last live `scroll` run, step durations: `launch_app` 10.9 s, `scroll_to row-40 down` 5.7 s, `swipe down` 1.5 s, `scroll_to name up` 2.3 s (it swiped, see below), `scroll_to row-99 down` ended with outcome `error` after 8.3 s (end of content, not the 30 s step timeout). The final UI tree has `row-40` at y = 788 on an 874-point screen and `name` at y = −1082, so the content really moved.
+
+Findings fixed during verification:
+- The first scenario swiped down twice. That already brought the name field back, so `scroll_to name up` finished in 0.4 s without swiping. One swipe is used now, and the step takes over 2 s.
+- The iOS parser failed the whole dump when the `Application` row was missing. That turned a transient dump into an immediate `runtime_unavailable` for `tap`, `wait_for_element` and `ui:` assertions, which kept polling before. The screen frame is now optional and only `swipe` without a selector and `scroll_to` require it. Same on Android.
+- An added test covers a direction variable that resolves to a bad value. Changing the value to `up` makes the test fail.
+- Removing the `one_last_row` assertion made the run INCONCLUSIVE (a run needs an assertion), so it is back, with a comment that the `scroll_to` outcome is what shows the row was on screen.
+
+Not verified: Android swipes and scrolling. The local emulator cannot boot on macOS 27.3. Whether a 500 ms `input swipe` flings past a mid-list target is unmeasured (ADR 0006 notes it).
+
+Follow-up from an independent Claude review of that commit (two low-severity findings, both fixed):
+- iOS `launch_app` ended on the first dump that parsed, even one without the screen frame, so a `scroll_to` right after launch could end at once with `runtime_unavailable`. Both screen gestures now read again every 250 ms until a dump has the frame, within the step's `timeout_ms`.
+- A runner test with a fake device that never reports a screen frame shows that `wait_for_element`, `tap` and an element `swipe` still succeed, and that a screen `swipe` and `scroll_to` time out without swiping. Restoring the immediate error makes it fail.
+
+After the fix: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed, `cargo test --workspace --locked` gave 88 passed, 0 failed, 4 ignored, and `ios_greeter_end_to_end` passed on a local iPhone simulator in 243 s with no simulator or idb companion left behind. A second independent review found no defects.

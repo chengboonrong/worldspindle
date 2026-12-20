@@ -439,29 +439,41 @@ impl Parser<'_> {
                     "UI operations need an app actor and payment operations a cashier",
                 )?;
                 if a.operation.is_ui() {
-                    let selector = a.selector.as_ref().is_some_and(|s| {
+                    check(a.args.is_none(), "UI operations do not take args")?;
+                    if matches!(a.operation, Operation::Swipe | Operation::ScrollTo) {
+                        check(a.direction.is_some(), "action.direction is required")?;
+                    } else {
+                        check(
+                            a.direction.is_none(),
+                            "direction is only for swipe and scroll_to",
+                        )?;
+                    }
+                    let selector = a.selector.as_ref().is_none_or(|s| {
                         match (s.id.as_deref(), s.text.as_deref()) {
                             (Some(id), None) => token(id),
                             (None, Some(text)) => ui_text(text),
                             _ => false,
                         }
                     });
-                    let wanted = (
-                        a.operation != Operation::LaunchApp,
-                        a.operation == Operation::TypeText,
-                    );
+                    let presence = match a.operation {
+                        Operation::LaunchApp => a.selector.is_none(),
+                        Operation::Swipe => true,
+                        _ => a.selector.is_some(),
+                    };
                     check(
-                        a.args.is_none()
-                            && wanted == (a.selector.is_some(), a.text.is_some())
-                            && (a.selector.is_none() || selector)
+                        presence && selector,
+                        "invalid selector for this UI operation",
+                    )?;
+                    check(
+                        a.text.is_some() == (a.operation == Operation::TypeText)
                             && a.text.as_deref().is_none_or(ui_text),
-                        "invalid selector or text for this UI operation",
+                        "invalid text for this UI operation",
                     )?;
                     return Ok(());
                 }
                 check(
-                    a.selector.is_none() && a.text.is_none(),
-                    "selector and text are for UI operations",
+                    a.selector.is_none() && a.text.is_none() && a.direction.is_none(),
+                    "selector, text and direction are for UI operations",
                 )?;
                 let Some(args) = &a.args else {
                     return Err(invalid(p, "action.args is required"));

@@ -11,7 +11,7 @@ mod tests;
 use crate::process::ProcError;
 use serde::Serialize;
 use serde_json::Value;
-use sim_spec::{Actor, ActorId, Selector};
+use sim_spec::{Actor, ActorId, Direction, Selector};
 use std::path::Path;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -32,6 +32,8 @@ pub(crate) enum DeviceError {
     NoPort,
     #[error("selector matches {0} elements")]
     Ambiguous(usize),
+    #[error("reached the end of the content without a visible match")]
+    NotFound,
     #[error("cancelled")]
     Cancelled,
     /// A boot failed and so did the cleanup of what it had created.
@@ -61,6 +63,13 @@ impl DeviceError {
     }
 }
 
+/// A dump can lack the screen frame mid-transition, which only matters to
+/// gestures that use the screen.
+pub(crate) struct Snapshot {
+    pub screen: Option<Frame>,
+    pub elements: Vec<Element>,
+}
+
 /// One accessibility node, normalized across platforms. `text` is the visible
 /// text: an Android node's text or content description, or an iOS element's
 /// value or label. Frames use the coordinates the platform's tap expects.
@@ -78,6 +87,29 @@ pub(crate) struct Frame {
     pub width: f64,
     pub height: f64,
 }
+impl Frame {
+    fn center(self) -> (f64, f64) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+    pub fn contains_center(self, frame: Frame) -> bool {
+        let (x, y) = frame.center();
+        (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
+    }
+    pub fn swipe(self, direction: Direction) -> ((i64, i64), (i64, i64)) {
+        let (cx, cy) = self.center();
+        let point = |fraction: f64| {
+            let (x, y) = match direction {
+                Direction::Up | Direction::Down => (cx, self.y + fraction * self.height),
+                Direction::Left | Direction::Right => (self.x + fraction * self.width, cy),
+            };
+            (x.round() as i64, y.round() as i64)
+        };
+        match direction {
+            Direction::Up | Direction::Left => (point(0.8), point(0.2)),
+            Direction::Down | Direction::Right => (point(0.2), point(0.8)),
+        }
+    }
+}
 impl Element {
     pub fn matches(&self, s: &Selector) -> bool {
         match (&s.id, &s.text) {
@@ -87,11 +119,8 @@ impl Element {
         }
     }
     pub fn center(&self) -> (i64, i64) {
-        let f = self.frame;
-        (
-            (f.x + f.width / 2.0).round() as i64,
-            (f.y + f.height / 2.0).round() as i64,
-        )
+        let (x, y) = self.frame.center();
+        (x.round() as i64, y.round() as i64)
     }
 }
 
@@ -143,11 +172,22 @@ impl Device {
         }
     }
     pub async fn elements(&self) -> Result<Vec<Element>> {
+        Ok(self.snapshot().await?.elements)
+    }
+    pub async fn snapshot(&self) -> Result<Snapshot> {
         match self {
-            Self::Android(d) => d.elements().await,
-            Self::Ios(d) => d.elements().await,
+            Self::Android(d) => d.snapshot().await,
+            Self::Ios(d) => d.snapshot().await,
             #[cfg(test)]
-            Self::Fake(d) => d.elements(),
+            Self::Fake(d) => Ok(d.snapshot()),
+        }
+    }
+    pub async fn swipe(&self, from: (i64, i64), to: (i64, i64)) -> Result<()> {
+        match self {
+            Self::Android(d) => d.swipe(from, to).await,
+            Self::Ios(d) => d.swipe(from, to).await,
+            #[cfg(test)]
+            Self::Fake(d) => d.swipe(from, to),
         }
     }
     pub async fn tap(&self, (x, y): (i64, i64)) -> Result<()> {
