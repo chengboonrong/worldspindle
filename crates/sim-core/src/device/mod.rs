@@ -212,6 +212,16 @@ impl Device {
             Self::Fake(d) => d.tap(x, y),
         }
     }
+    /// The device's log for this run, oldest line first, for the evidence the
+    /// runner keeps before teardown. Bounded by the platform method.
+    pub async fn logs(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Android(d) => d.logs().await,
+            Self::Ios(d) => d.logs().await,
+            #[cfg(test)]
+            Self::Fake(d) => d.logs(),
+        }
+    }
     /// Android's system back button. The loader keeps it off iOS actors.
     pub async fn press_back(&self) -> Result<()> {
         match self {

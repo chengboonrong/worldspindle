@@ -223,3 +223,21 @@ Removing the loader's Android-only check, or changing the key code, makes a test
 
 Not verified: back with an open soft keyboard, which Android uses to close the keyboard first. Back on an app that uses predictive back (`enableOnBackInvokedCallback`) was not tried; the key is the same.
 
+# MVP · Device logs in run evidence · 20 December 2026
+
+At the owner's request, Codex (`gpt-6.3-astra`) wrote three slices in parallel, one worktree each, against an interface Claude committed first (`5a00e57`): Android, iOS, and the runner with the fake device. Claude read each diff, merged them without conflicts, wrote the docs, tightened the live checks and ran everything below.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 122 passed, 0 failed, 4 ignored (live device tests) |
+| `ios_greeter_end_to_end` on a local iPhone simulator | Passed. Each scenario's `phone-device.log` held `Greeter[` lines: 1,215 to 4,011 lines, at most 837 KB |
+| `android_greeter_end_to_end` through Simee | Passed. Each log mentioned `dev.worldspindle.greeter`: 6,051 to 23,910 lines, at most 3.5 MB |
+
+Findings during verification:
+- With `-t 20000`, Android dumps reached 31,344 lines and 4.7 MB, so `-t` applies to each log buffer, not in total. That was too close to the 8 MiB limit, which would turn a passing run into an error, so the count is now 6,000. The largest dump was then 23,910 lines, which is still more than three buffers of 6,000; which buffers logcat reads on this image was not checked.
+- A review found that the live check for a non-empty log could not catch a wrong iOS process filter, because `log show` prints a header even when nothing matches. The live tests now require the app's own lines.
+
+One independent Claude review found no code defects. Not verified: `logcat -c` failing just after boot, which some images reportedly do (it is a boot error here, with normal cleanup); a `plutil` failure leaving no simulator, checked only by reading the code because the tool paths cannot be faked; and very chatty apps nearing 8 MiB.
+

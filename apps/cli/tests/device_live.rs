@@ -92,8 +92,11 @@ fn run(pkg: &Path, world: &str, scenario: &str) -> (i32, Value) {
                 String::from_utf8_lossy(&output.stderr)
             )
         });
-    let report: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
-    (output.status.code().unwrap(), report)
+    let mut value: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    // The report does not serialize its directory; checks read artifacts from it.
+    let dir = Path::new(report).parent().unwrap();
+    value["directory"] = Value::from(dir.to_str().unwrap());
+    (output.status.code().unwrap(), value)
 }
 
 /// Status, errors and each step's result, for failure messages.
@@ -126,6 +129,18 @@ fn check_pass(report: &Value, actors: &[&str]) {
         }
         assert!(report["artifacts"][format!("{actor}-screen.png")].is_string());
         assert!(report["artifacts"][format!("{actor}-ui.json")].is_string());
+        // The log must hold the app's own lines: `log show` prints a header
+        // even when its process filter matches nothing.
+        let log = format!("{actor}-device.log");
+        assert!(report["artifacts"][&log].is_string(), "{log}");
+        let dir = PathBuf::from(report["directory"].as_str().unwrap());
+        let text = String::from_utf8_lossy(&fs::read(dir.join(&log)).unwrap()).into_owned();
+        let app = if runtime["platform"] == "android" {
+            "dev.worldspindle.greeter"
+        } else {
+            "Greeter["
+        };
+        assert!(text.contains(app), "{log} has no {app} lines");
     }
     check_released(report);
 }

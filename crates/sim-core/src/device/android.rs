@@ -164,6 +164,11 @@ impl App {
                 _ = sleep(Duration::from_secs(1)) => {}
             }
         }
+        let args = ["-s", &self.serial, "logcat", "-c"];
+        (self.android)
+            .adb_run(&args, SMALL, Duration::from_secs(15), true)
+            .await
+            .map_err(adb_err("adb logcat -c"))?;
         for key in [
             "window_animation_scale",
             "transition_animation_scale",
@@ -245,6 +250,25 @@ impl App {
         ])
         .await
         .map(drop)
+    }
+
+    pub async fn logs(&self) -> Result<Vec<u8>> {
+        let args = [
+            "-s",
+            &self.serial,
+            "logcat",
+            "-d",
+            "-v",
+            "threadtime",
+            "-t",
+            // Per buffer (main, system, crash): 20,000 gave 31,000 lines and
+            // 4.7 MB in one live run, too close to the 8 MiB limit.
+            "6000",
+        ];
+        (self.android)
+            .adb_run(&args, 8 * 1024 * 1024, Duration::from_secs(30), true)
+            .await
+            .map_err(adb_err("adb logcat"))
     }
 
     pub async fn press_back(&self) -> Result<()> {

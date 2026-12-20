@@ -8,6 +8,8 @@ const STOP: &str = "simee shutdown clone";
 const DELETE: &str = "simee delete clone";
 const DEVICES: &str = "adb devices -l";
 const NAME: &str = "adb -s emulator-5554 emu avd name";
+const BOOT_COMPLETED: &str = "adb -s emulator-5554 shell getprop sys.boot_completed";
+const CLEAR_LOGS: &str = "adb -s emulator-5554 logcat -c";
 const INSTALL: &str = "adb -s emulator-5554 install -r -t test.apk";
 
 const TOOL: &str = r#"#!/bin/sh
@@ -73,6 +75,17 @@ case "$tool $*" in
     printf 'clone\nOK\n';;
   "adb -s emulator-5554 emu kill") echo Shutdown > state; touch killed;;
   "adb -s emulator-5554 shell getprop sys.boot_completed") echo 1;;
+  "adb -s emulator-5554 logcat -c")
+    case "$mode" in
+      clear_failed) fail "clear failed";;
+      cancel_clear) touch ready; exec /bin/sleep 5;;
+    esac;;
+  "adb -s emulator-5554 logcat -d -v threadtime -t 6000")
+    case "$mode" in
+      dump_failed) fail "dump failed";;
+      overflow) exec head -c 8388609 /dev/zero;;
+    esac
+    printf 'first\nsecond\n';;
   "adb -s emulator-5554 shell settings put global "*) ;;
   "adb -s emulator-5554 install "*)
     case "$mode" in install|install_leak) fail "install failed";; esac;;
@@ -156,11 +169,72 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn failed_or_cancelled_log_clear_stops_and_deletes_the_clone() {
+    for mode in ["clear_failed", "cancel_clear"] {
+        let f = Fixture::new(mode);
+        if mode == "cancel_clear" {
+            assert!(matches!(f.cancelled_boot().await, Error::Cancelled));
+        } else {
+            assert!(matches!(
+                f.boot(2000).await,
+                Err(Error::Tool("adb logcat -c", _))
+            ));
+        }
+        assert_eq!(
+            f.calls(),
+            [
+                CLONE,
+                BOOT,
+                DEVICES,
+                NAME,
+                BOOT_COMPLETED,
+                CLEAR_LOGS,
+                LIST,
+                STOP,
+                DEVICES,
+                DELETE,
+                LIST
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn logs_return_the_recent_dump_unchanged() {
+    let f = Fixture::new("ok");
+    let app = f.boot(2000).await.unwrap();
+    let before = f.calls().len();
+    assert_eq!(app.logs().await.unwrap(), b"first\nsecond\n");
+    assert_eq!(
+        &f.calls()[before..],
+        ["adb -s emulator-5554 logcat -d -v threadtime -t 6000"]
+    );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn logs_reject_failed_or_oversized_dumps() {
+    for (mode, expected) in [
+        ("dump_failed", AndroidError::Exit(Some(1))),
+        ("overflow", AndroidError::Overflow),
+    ] {
+        let f = Fixture::new(mode);
+        let app = f.boot(2000).await.unwrap();
+        assert!(
+            matches!(app.logs().await, Err(Error::Tool("adb logcat", msg))
+            if msg == expected.to_string())
+        );
+        app.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn teardown_checks_disconnect_before_delete_even_when_cancelled() {
     let f = Fixture::new("ok");
     let app = f.boot(2000).await.unwrap();
     let before = f.calls().len();
     f.cancel.send(true).unwrap();
+    assert!(matches!(app.logs().await, Err(Error::Cancelled)));
     app.shutdown().await.unwrap();
     assert_eq!(&f.calls()[before..], [LIST, STOP, DEVICES, DELETE, LIST]);
 }
@@ -269,8 +343,20 @@ async fn serial_lookup_retries_no_match_and_skips_offline_emulators() {
     let app = f.boot(2000).await.unwrap();
     let other = "adb -s emulator-5556 emu avd name";
     assert_eq!(
-        &f.calls()[..8],
-        [CLONE, BOOT, DEVICES, other, NAME, DEVICES, other, NAME]
+        &f.calls()[..11],
+        [
+            CLONE,
+            BOOT,
+            DEVICES,
+            other,
+            NAME,
+            DEVICES,
+            other,
+            NAME,
+            BOOT_COMPLETED,
+            CLEAR_LOGS,
+            "adb -s emulator-5554 shell settings put global window_animation_scale 0"
+        ]
     );
     assert_eq!(app.serial, "emulator-5554");
     app.shutdown().await.unwrap();
