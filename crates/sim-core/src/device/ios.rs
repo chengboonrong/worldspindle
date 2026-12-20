@@ -163,6 +163,11 @@ impl App {
         .map(drop)
     }
 
+    /// Stub for the device-logs slice; replaced by the iOS implementation.
+    pub async fn logs(&self) -> Result<Vec<u8>> {
+        Err(Error::Invalid("ios logs not implemented"))
+    }
+
     pub async fn clear_text(&self, n: usize) -> Result<()> {
         // HID usages: 42 is Backspace, 76 is Delete Forward.
         for code in ["42", "76"] {

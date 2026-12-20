@@ -161,6 +161,10 @@ impl Fake {
         }
         Ok(())
     }
+    /// Stub for the device-logs slice; replaced by the core implementation.
+    pub fn logs(&self) -> Result<Vec<u8>> {
+        Err(Error::Invalid("fake logs not implemented"))
+    }
     pub fn press_back(&self) -> Result<()> {
         self.log("back".into());
         self.state.borrow_mut().greeting = "Back pressed".into();

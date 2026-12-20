@@ -247,6 +247,11 @@ impl App {
         .map(drop)
     }
 
+    /// Stub for the device-logs slice; replaced by the Android implementation.
+    pub async fn logs(&self) -> Result<Vec<u8>> {
+        Err(Error::Invalid("android logs not implemented"))
+    }
+
     pub async fn press_back(&self) -> Result<()> {
         // KEYCODE_BACK.
         self.shell(&["input", "keyevent", "4"]).await.map(drop)
