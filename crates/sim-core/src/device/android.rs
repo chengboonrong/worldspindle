@@ -247,6 +247,21 @@ impl App {
         .map(drop)
     }
 
+    pub async fn clear_text(&self, n: usize) -> Result<()> {
+        // KEYCODE_DEL deletes before the cursor, KEYCODE_FORWARD_DEL after it.
+        for code in ["67", "112"] {
+            let mut left = n;
+            while left > 0 {
+                let k = left.min(100);
+                let mut args = vec!["input", "keyevent"];
+                args.extend(std::iter::repeat_n(code, k));
+                self.shell(&args).await?;
+                left -= k;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn type_text(&self, text: &str) -> Result<()> {
         // `input text` reads %s as a space.
         self.shell(&["input", "text", &text.replace(' ', "%s")])

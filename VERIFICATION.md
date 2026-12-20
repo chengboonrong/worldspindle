@@ -188,3 +188,22 @@ After the fix: `cargo fmt --all --check` and `cargo clippy --workspace --all-tar
 The tree of this branch merged with `main` after #6 was tested locally. `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed. `cargo test --workspace --locked` gave 105 passed, 0 failed, 4 ignored. `android_greeter_end_to_end` with `WORLDSPINDLE_ANDROID_RUNNER=simee WORLDSPINDLE_AVD=ws_simee_golden` ran `greet`, `scroll` and the negative scenario in 124 s and passed. Afterwards ADB listed no device and no `emu` or QEMU process was left. This closes "Not verified: Android swipes and scrolling" from the scroll entry. Whether a 500 ms `input swipe` flings past a target in the middle of a list is still unmeasured; the fixture's `scroll_to row-40` and `scroll_to name up` did not overshoot.
 
 A separate run measured mid-list targets on the same Simee setup. It used `sim-cli` at `429bd01` (this branch rebased on #6, before `9fe45b1` was merged in) and the Greeter APK built from #6's app source, which is unchanged since. A temporary package outside the repo (not committed) scrolled down to `row-12`, `row-20` and `row-27`, then up to `row-8`. Each step returned `ok` in 2.3 to 5.6 s, and the `ui:phone` assertions for `row-12` and `row-8` observed one on-screen match each, so the run was PASS. UIAutomator lists only on-screen rows; the final tree held `row-6` to `row-20`, about 13 rows of 96 px. No target was skipped, so in this run a 500 ms swipe did not fling past a mid-list row. This is one run on one device profile, not a bound for faster devices. The clone was deleted. In an earlier `android_greeter_end_to_end` run from this session, `scroll_to row-40` took 13.8 s, `scroll_to name up` 9.2 s, and `scroll_to row-99` ended with `error` after 21.6 s, at the end of the content and before its 30 s timeout. That test needs `ANDROID_HOME` set for its ADB check.
+
+# MVP · clear_text for app actors · 20 December 2026
+
+Claude implemented it. The design follows Maestro's `eraseText` (Apache-2.0), but deletes both before and after the cursor, by the length the tree shows.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 110 passed, 0 failed, 4 ignored (live device tests) |
+| `ios_greeter_end_to_end` on a local iPhone simulator | Passed twice: `greet`, `scroll`, `clear` PASS, the negative scenario FAIL as expected. `clear_name` took 7.4 s and 6.0 s |
+| `android_greeter_end_to_end` through Simee (`ws_simee_golden`) | Passed: `clear` gave `Hello, Bob`, `clear_name` took 17.6 s |
+
+The first live iOS run of the first version failed: clearing "Ada Lovelace" left "Ada ", so the greeting read "Hello, Ada Bob". The same idb commands emptied the field every time when run by hand on a scratch simulator, with or without a pause after the tap. The deleted count (8) matches a tree read of "Ada Love" taken before the typed text had settled. The journal does not record the count, so this is inferred. The step now counts from a read that matches the one 250 ms before it, and repeats until a pass changes nothing. Removing the settle step, or the repeat, makes a runner test fail. A second Claude session was running live device tests on the same host at the time.
+
+Two independent Claude reviews found no correctness defects. The fixes they suggested were applied: a misplaced doc comment, an overflow in the test-only fake, and a test comment.
+
+Not verified: a field whose cursor lands mid-text on a real device. The fixture's tap lands past the end of the text, so the forward-delete path is covered only by the fake and by the Android command test. iOS key commands have no command-level test. Secure fields and fields that show less than they hold are documented limits.
+

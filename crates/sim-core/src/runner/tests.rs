@@ -966,6 +966,76 @@ async fn scroll_deadline_includes_settling() {
 }
 
 #[tokio::test]
+async fn clear_text_empties_the_field_wherever_the_cursor_is() {
+    // The fake puts the cursor at the start on every tap, so backspaces alone
+    // would leave "Ada" in place.
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: type, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada}}
+  - {id: clear, action: {actor: phone, operation: clear_text, selector: {id: name}}}
+  - {id: again, action: {actor: phone, operation: clear_text, selector: {id: name}}}
+  - {id: retype, action: {actor: phone, operation: type_text, selector: {id: name}, text: Bob}}
+  - {id: greet, action: {actor: phone, operation: tap, selector: {id: greet}}}
+  - {id: name, assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: Bob}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: greeting}, field: text, operator: equals, expected: "Hello, Bob"}}
+"#;
+    let (_dir, p) = app_world("fake", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!([
+            "launch",
+            "tap 50 5",
+            "type Ada",
+            "tap 50 5",
+            "clear 3",
+            "clear 0",
+            "tap 50 5",
+            "clear 0",
+            "tap 50 5",
+            "type Bob",
+            "tap 50 25"
+        ])
+    );
+}
+
+#[tokio::test]
+async fn clear_text_counts_from_a_settled_read() {
+    // The tree shows "Ada Lo" for two reads after typing, like the stale read
+    // that left "Ada " in a live iOS run.
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: type, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada Lovelace}}
+  - {id: clear, action: {actor: phone, operation: clear_text, selector: {id: name}}}
+  - {id: retype, action: {actor: phone, operation: type_text, selector: {id: name}, text: Bob}}
+  - {id: greet, action: {actor: phone, operation: tap, selector: {id: greet}}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: greeting}, field: text, operator: equals, expected: "Hello, Bob"}}
+"#;
+    let (_dir, p) = app_world("fake-lag", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    let log = rep.cleanup[0]["device"]["log"].as_array().unwrap();
+    assert!(log.contains(&json!("clear 12")), "{log:?}");
+}
+
+#[tokio::test]
+async fn clear_text_rejects_an_ambiguous_target() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: clear, action: {actor: phone, operation: clear_text, selector: {id: greet}}}
+"#;
+    let (_dir, p) = app_world("fake-twin", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(rep.steps[1]["outcome"], "error");
+    assert_eq!(rep.cleanup[0]["device"]["log"], json!(["launch"]));
+}
+
+#[tokio::test]
 async fn missing_elements_time_out_unless_expected() {
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}

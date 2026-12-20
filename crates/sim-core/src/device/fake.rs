@@ -1,6 +1,7 @@
 //! An in-memory Greeter for runner tests. An `android-app` actor whose AVD name
 //! starts with `fake` boots one. `fake-noboot` fails to boot, `fake-twin` shows
 //! two `greet` buttons, `fake-list` adds 30 scrollable rows,
+//! `fake-lag` shows half of the typed name in the next two reads,
 //! `fake-noscreen` never reports a screen frame once launched,
 //! `fake-stuck` never finishes shutting down, and
 //! `fake-leak` is cancelled during boot and then fails to clean up.
@@ -26,6 +27,11 @@ pub(crate) struct Fake {
 struct State {
     launched: bool,
     focused: bool,
+    /// Character index in `name`. A tap puts it at the start, the worst case
+    /// for clearing.
+    cursor: usize,
+    /// `fake-lag`: what the next reads show instead of `name`, and how many.
+    stale: Option<(String, u8)>,
     name: String,
     greeting: String,
     offset: i64,
@@ -44,6 +50,11 @@ fn element(id: &str, text: &str, y: f64) -> Element {
             height: 10.0,
         },
     }
+}
+
+/// Byte offset of character `i`, clamped to the end.
+fn byte(s: &str, i: usize) -> usize {
+    s.char_indices().nth(i).map_or(s.len(), |(b, _)| b)
 }
 
 impl Fake {
@@ -80,7 +91,14 @@ impl Fake {
             width: 100.0,
             height: 200.0,
         };
-        let s = self.state.borrow();
+        let mut s = self.state.borrow_mut();
+        let name = match &mut s.stale {
+            Some((shown, left)) if *left > 0 => {
+                *left -= 1;
+                shown.clone()
+            }
+            _ => s.name.clone(),
+        };
         if !s.launched {
             return Snapshot {
                 screen: Some(screen),
@@ -88,7 +106,7 @@ impl Fake {
             };
         }
         let mut out = vec![
-            element("name", &s.name, 0.0),
+            element("name", &name, 0.0),
             element("greet", "Greet", 20.0),
             element("greeting", &s.greeting, 40.0),
         ];
@@ -120,7 +138,10 @@ impl Fake {
         self.log(format!("tap {x} {y}"));
         let mut s = self.state.borrow_mut();
         match y {
-            5 => s.focused = true,
+            5 => {
+                s.focused = true;
+                s.cursor = 0;
+            }
             25 => s.greeting = format!("Hello, {}", s.name),
             _ => s.focused = false,
         }
@@ -130,7 +151,27 @@ impl Fake {
         self.log(format!("type {text}"));
         let mut s = self.state.borrow_mut();
         if s.focused {
-            s.name.push_str(text);
+            let at = byte(&s.name, s.cursor);
+            s.name.insert_str(at, text);
+            s.cursor += text.chars().count();
+            if self.kind == "fake-lag" {
+                let half = s.name.chars().count() / 2;
+                s.stale = Some((s.name.chars().take(half).collect(), 2));
+            }
+        }
+        Ok(())
+    }
+    pub fn clear_text(&self, n: usize) -> Result<()> {
+        self.log(format!("clear {n}"));
+        let mut s = self.state.borrow_mut();
+        if s.focused {
+            let start = s.cursor.saturating_sub(n);
+            let (from, to) = (
+                byte(&s.name, start),
+                byte(&s.name, s.cursor.saturating_add(n)),
+            );
+            s.name.replace_range(from..to, "");
+            s.cursor = start;
         }
         Ok(())
     }
