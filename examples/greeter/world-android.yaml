@@ -21,3 +21,4 @@ scenarios:
   - scenarios/greet_wrong_name_negative.yaml
   - scenarios/scroll.yaml
   - scenarios/clear.yaml
+  - scenarios/back.yaml

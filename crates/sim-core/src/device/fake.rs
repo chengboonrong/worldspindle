@@ -161,6 +161,11 @@ impl Fake {
         }
         Ok(())
     }
+    pub fn press_back(&self) -> Result<()> {
+        self.log("back".into());
+        self.state.borrow_mut().greeting = "Back pressed".into();
+        Ok(())
+    }
     pub fn clear_text(&self, n: usize) -> Result<()> {
         self.log(format!("clear {n}"));
         let mut s = self.state.borrow_mut();

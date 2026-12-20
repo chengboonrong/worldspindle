@@ -542,6 +542,7 @@ steps:
   - {id: carousel, action: {actor: iphone, operation: swipe, direction: left, selector: {id: carousel}}}
   - {id: scroll, action: {actor: droid, operation: scroll_to, selector: {id: row-40}, direction: $travel}}
   - {id: clear, action: {actor: iphone, operation: clear_text, selector: {text: Ada}}}
+  - {id: back, action: {actor: droid, operation: press_back}}
 "#;
     app_package(APP_WORLD, case).unwrap();
 }
@@ -551,6 +552,13 @@ fn invalid_swipe_and_scroll_steps() {
     for (action, reason) in [
         ("swipe", "direction is required"),
         ("clear_text", "invalid selector"),
+        ("press_back, selector: {id: x}", "invalid selector"),
+        ("press_back, text: Ada", "invalid text"),
+        ("press_back, direction: up", "direction is only for"),
+        (
+            "press_back, args: {order_id: o, amount_minor: 1, currency: MYR}",
+            "do not take args",
+        ),
         ("clear_text, selector: {}", "invalid selector"),
         ("clear_text, selector: {id: x}, text: Ada", "invalid text"),
         (
@@ -640,6 +648,7 @@ fn ui_and_payment_operations_stay_with_their_actor_kinds() {
         "  - {id: x5, action: {actor: cashier, operation: swipe, direction: left}}",
         "  - {id: x6, action: {actor: cashier, operation: scroll_to, direction: down, selector: {id: x}}}",
         "  - {id: x7, action: {actor: cashier, operation: clear_text, selector: {id: x}}}",
+        "  - {id: x8, action: {actor: cashier, operation: press_back}}",
         "  - {id: x3, action: {actor: phone, operation: print_receipt, args: {order_id: ORD-1, amount_minor: 1, currency: MYR}}}",
         "  - {id: x4, assert: {source: \"ui:cashier\", query: elements, operator: count_equals, expected: 1}}",
     ] {
@@ -649,4 +658,17 @@ fn ui_and_payment_operations_stay_with_their_actor_kinds() {
             "{extra}: {err}"
         );
     }
+}
+
+#[test]
+fn press_back_is_android_only() {
+    let case = APP_CASE.replace(
+        "{id: launch, action: {actor: droid, operation: launch_app}}",
+        "{id: launch, action: {actor: iphone, operation: press_back}}",
+    );
+    let err = app_package(APP_WORLD, &case).unwrap_err().to_string();
+    assert!(
+        err.contains("press_back needs an android-app actor"),
+        "{err}"
+    );
 }

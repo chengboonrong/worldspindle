@@ -207,3 +207,19 @@ Two independent Claude reviews found no correctness defects. The fixes they sugg
 
 Not verified: a field whose cursor lands mid-text on a real device. The fixture's tap lands past the end of the text, so the forward-delete path is covered only by the fake and by the Android command test. iOS key commands have no command-level test. Secure fields and fields that show less than they hold are documented limits.
 
+# MVP · press_back for Android app actors · 20 December 2026
+
+Claude implemented it. iOS has no system back button, so the loader rejects `press_back` on `ios-app` actors.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 113 passed, 0 failed, 4 ignored (live device tests) |
+| `android_greeter_end_to_end` through Simee (`ws_simee_golden`) | Passed: `greet`, `scroll`, `clear`, `back` PASS, the negative scenario FAIL as expected. `back` read `Back pressed`, and the adapter listed `press_back` |
+| `ios_greeter_end_to_end` on a local iPhone simulator | Passed (`greet`, `scroll`, `clear`). It does not run `back` |
+
+Removing the loader's Android-only check, or changing the key code, makes a test fail. One independent Claude review found no defects. On its suggestion, the back scenario now waits for the screen before pressing back, so a key sent before the window takes input cannot be lost. Android was run twice after that change. The first run failed only in the test's own leftover check: another session's Simee clone had taken `emulator-5554` after this run's emulator exited, and the check looks only at whether the serial is listed. Run again once no other emulator was running, it passed in 154 s with no device left. The check could compare the AVD name behind the serial; that is not done here.
+
+Not verified: back with an open soft keyboard, which Android uses to close the keyboard first. Back on an app that uses predictive back (`enableOnBackInvokedCallback`) was not tried; the key is the same.
+

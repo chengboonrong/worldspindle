@@ -391,3 +391,16 @@ async fn clear_text_deletes_both_sides_of_the_cursor_in_batches() {
     );
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn press_back_sends_the_back_key() {
+    let f = Fixture::new("ok");
+    let app = f.boot(2000).await.unwrap();
+    let before = f.calls().len();
+    app.press_back().await.unwrap();
+    assert_eq!(
+        &f.calls()[before..],
+        ["adb -s emulator-5554 shell input keyevent 4"]
+    );
+    app.shutdown().await.unwrap();
+}

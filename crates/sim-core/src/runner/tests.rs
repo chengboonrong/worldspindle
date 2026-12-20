@@ -1022,6 +1022,25 @@ async fn clear_text_counts_from_a_settled_read() {
 }
 
 #[tokio::test]
+async fn press_back_reaches_the_app() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: back, action: {actor: phone, operation: press_back}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: greeting}, field: text, operator: equals, expected: Back pressed}}
+"#;
+    let (_dir, p) = app_world("fake", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(rep.cleanup[0]["device"]["log"], json!(["launch", "back"]));
+    let caps = &rep.manifest["adapters"]["phone"]["capabilities"];
+    assert!(
+        caps.as_array().unwrap().contains(&json!("press_back")),
+        "{caps}"
+    );
+}
+
+#[tokio::test]
 async fn clear_text_rejects_an_ambiguous_target() {
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}

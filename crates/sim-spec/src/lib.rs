@@ -247,6 +247,7 @@ pub enum Operation {
     Tap,
     TypeText,
     ClearText,
+    PressBack,
     WaitForElement,
     Swipe,
     ScrollTo,

@@ -8,8 +8,16 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-/** Test fixture: type a name, press Greet, read the greeting. */
+/** Test fixture: type a name, press Greet, read the greeting. Back shows "Back pressed". */
 public class MainActivity extends Activity {
+    private TextView greeting;
+
+    /** Shows the press instead of closing, so a scenario can observe it. */
+    @Override
+    public void onBackPressed() {
+        greeting.setText("Back pressed");
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -23,7 +31,7 @@ public class MainActivity extends Activity {
         Button greet = new Button(this);
         greet.setId(R.id.greet);
         greet.setText("Greet");
-        TextView greeting = new TextView(this);
+        greeting = new TextView(this);
         greeting.setId(R.id.greeting);
         greeting.setTextSize(24);
         greet.setOnClickListener(v -> greeting.setText("Hello, " + name.getText()));
