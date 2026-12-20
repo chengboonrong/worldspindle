@@ -98,7 +98,7 @@ impl Runner {
             let info = json!({
                 "name": name,
                 "version": env!("CARGO_PKG_VERSION"),
-                "capabilities": ["launch_app","tap","type_text","wait_for_element","elements"],
+                "capabilities": ["launch_app","tap","type_text","clear_text","wait_for_element","swipe","scroll_to","elements"],
                 "fidelity": "real-runtime"
             });
             adapters.insert(id.0.clone(), info);
@@ -973,6 +973,10 @@ impl Ctx<'_> {
                     }
                     Ok(())
                 }
+                (Operation::ClearText, Some(s), _) => {
+                    device.tap(find(&device, s).await?.center()).await?;
+                    clear(&device, s).await
+                }
                 (Operation::WaitForElement, Some(s), _) => find(&device, s).await.map(drop),
                 _ => unreachable!("validated UI action"),
             }
@@ -1039,6 +1043,39 @@ async fn screen_snapshot(
             return Ok((screen, snapshot));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Polls until the single match shows the same text in two reads 250 ms
+/// apart. A read right after typing can show only part of what was typed.
+async fn settled_text(
+    device: &Device,
+    selector: &Selector,
+) -> crate::device::Result<Option<String>> {
+    let mut last = find(device, selector).await?.text;
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = find(device, selector).await?.text;
+        if now == last {
+            return Ok(now);
+        }
+        last = now;
+    }
+}
+
+/// Deletes what the field shows until a pass changes nothing, which an empty
+/// field showing its placeholder also satisfies. The caller's deadline bounds it.
+async fn clear(device: &Device, selector: &Selector) -> crate::device::Result<()> {
+    let mut previous = None;
+    loop {
+        let text = settled_text(device, selector).await?;
+        if previous.as_ref() == Some(&text) {
+            return Ok(());
+        }
+        device
+            .clear_text(text.as_deref().map_or(0, |t| t.chars().count()))
+            .await?;
+        previous = Some(text);
     }
 }
 

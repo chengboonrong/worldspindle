@@ -541,6 +541,7 @@ steps:
   - {id: screen, action: {actor: droid, operation: swipe, direction: up}}
   - {id: carousel, action: {actor: iphone, operation: swipe, direction: left, selector: {id: carousel}}}
   - {id: scroll, action: {actor: droid, operation: scroll_to, selector: {id: row-40}, direction: $travel}}
+  - {id: clear, action: {actor: iphone, operation: clear_text, selector: {text: Ada}}}
 "#;
     app_package(APP_WORLD, case).unwrap();
 }
@@ -549,6 +550,17 @@ steps:
 fn invalid_swipe_and_scroll_steps() {
     for (action, reason) in [
         ("swipe", "direction is required"),
+        ("clear_text", "invalid selector"),
+        ("clear_text, selector: {}", "invalid selector"),
+        ("clear_text, selector: {id: x}, text: Ada", "invalid text"),
+        (
+            "clear_text, selector: {id: x}, direction: up",
+            "direction is only for",
+        ),
+        (
+            "clear_text, selector: {id: x}, args: {order_id: o, amount_minor: 1, currency: MYR}",
+            "do not take args",
+        ),
         ("swipe, direction: diagonal", "/action/direction"),
         ("launch_app, direction: up", "direction is only for"),
         (
@@ -627,6 +639,7 @@ fn ui_and_payment_operations_stay_with_their_actor_kinds() {
         "  - {id: x2, action: {actor: cashier, operation: launch_app}}",
         "  - {id: x5, action: {actor: cashier, operation: swipe, direction: left}}",
         "  - {id: x6, action: {actor: cashier, operation: scroll_to, direction: down, selector: {id: x}}}",
+        "  - {id: x7, action: {actor: cashier, operation: clear_text, selector: {id: x}}}",
         "  - {id: x3, action: {actor: phone, operation: print_receipt, args: {order_id: ORD-1, amount_minor: 1, currency: MYR}}}",
         "  - {id: x4, assert: {source: \"ui:cashier\", query: elements, operator: count_equals, expected: 1}}",
     ] {

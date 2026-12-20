@@ -78,6 +78,7 @@ case "$tool $*" in
     case "$mode" in install|install_leak) fail "install failed";; esac;;
   "adb -s emulator-5554 shell cmd package resolve-activity "*) echo test.app/.Main;;
   "adb -s emulator-5554 shell getprop ro.build.version.sdk") echo 36;;
+  "adb -s emulator-5554 shell input keyevent "*) ;;
   *) fail "unexpected command";;
 esac
 "#;
@@ -363,4 +364,30 @@ async fn cancelled_sdk_teardown_still_confirms_disconnect() {
         .unwrap();
     assert_eq!(info["graceful"], true);
     assert_eq!(f.calls(), ["adb -s emulator-5554 emu kill", DEVICES]);
+}
+
+#[tokio::test]
+async fn clear_text_deletes_both_sides_of_the_cursor_in_batches() {
+    let f = Fixture::new("ok");
+    let app = f.boot(2000).await.unwrap();
+    let before = f.calls().len();
+    app.clear_text(0).await.unwrap();
+    assert_eq!(f.calls().len(), before, "nothing to delete, no key events");
+    app.clear_text(150).await.unwrap();
+    let keys = |code: &str, n: usize| {
+        format!(
+            "adb -s emulator-5554 shell input keyevent{}",
+            format!(" {code}").repeat(n)
+        )
+    };
+    assert_eq!(
+        &f.calls()[before..],
+        [
+            keys("67", 100),
+            keys("67", 50),
+            keys("112", 100),
+            keys("112", 50)
+        ]
+    );
+    app.shutdown().await.unwrap();
 }

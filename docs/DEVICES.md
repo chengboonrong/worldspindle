@@ -76,7 +76,7 @@ actors:
 
 - `launch_app` starts the app fresh.
 - In the [scroll example](../examples/greeter/scenarios/scroll.yaml), `scroll_to` travels down through the content to row 40 and `swipe` moves the finger down to return toward the top.
-- `tap`, `type_text` and `wait_for_element` take `selector: {id: ...}` or `selector: {text: ...}`. An `id` is an Android resource ID name, such as `login` for `com.example.app:id/login`, or an iOS `accessibilityIdentifier`. A selector waits for exactly one match within `timeout_ms`, and several matches are an error.
+- `tap`, `type_text`, `clear_text` and `wait_for_element` take `selector: {id: ...}` or `selector: {text: ...}`. An `id` is an Android resource ID name, such as `login` for `com.example.app:id/login`, or an iOS `accessibilityIdentifier`. A selector waits for exactly one match within `timeout_ms`, and several matches are an error.
 - `assert` with `source: "ui:<actor>"` and `query: elements` reads the live tree. Rows have `id`, `text`, `enabled` and `frame`.
 - Typed and matched text may use letters, digits, space and `_.,@-`.
 
@@ -100,4 +100,4 @@ These tests run locally, not in hosted CI. Run them before pushing a change to t
 
 ## Limits
 
-No clear, back button or system dialog handling yet. Visibility for `scroll_to` uses the whole screen frame, so an element under the status bar counts as visible. A `swipe` on a partly off-screen element uses its full frame, as `tap` uses its centre. No device logs in evidence. Boots are sequential. Physical devices are out of scope.
+No back button or system dialog handling yet. `clear_text` deletes the length the tree shows, so a field that shows less than it holds (a secure field, or text truncated for display) can keep characters. Visibility for `scroll_to` uses the whole screen frame, so an element under the status bar counts as visible. A `swipe` on a partly off-screen element uses its full frame, as `tap` uses its centre. No device logs in evidence. Boots are sequential. Physical devices are out of scope.

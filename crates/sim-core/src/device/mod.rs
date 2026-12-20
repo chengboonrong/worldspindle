@@ -212,6 +212,16 @@ impl Device {
             Self::Fake(d) => d.tap(x, y),
         }
     }
+    /// Deletes `n` characters before the cursor and `n` after it, so the text
+    /// the tree showed goes wherever the tap put the cursor.
+    pub async fn clear_text(&self, n: usize) -> Result<()> {
+        match self {
+            Self::Android(d) => d.clear_text(n).await,
+            Self::Ios(d) => d.clear_text(n).await,
+            #[cfg(test)]
+            Self::Fake(d) => d.clear_text(n),
+        }
+    }
     /// Types into the focused element. The loader limits `text` to a
     /// shell-safe alphabet.
     pub async fn type_text(&self, text: &str) -> Result<()> {

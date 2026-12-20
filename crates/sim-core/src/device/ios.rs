@@ -163,6 +163,21 @@ impl App {
         .map(drop)
     }
 
+    pub async fn clear_text(&self, n: usize) -> Result<()> {
+        // HID usages: 42 is Backspace, 76 is Delete Forward.
+        for code in ["42", "76"] {
+            let mut left = n;
+            while left > 0 {
+                let k = left.min(100);
+                let mut args = vec!["key-sequence"];
+                args.extend(std::iter::repeat_n(code, k));
+                self.idb(&args, SMALL).await?;
+                left -= k;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn type_text(&self, text: &str) -> Result<()> {
         self.idb(&["text", text], SMALL).await.map(drop)
     }

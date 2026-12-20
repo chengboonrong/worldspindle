@@ -246,6 +246,7 @@ pub enum Operation {
     LaunchApp,
     Tap,
     TypeText,
+    ClearText,
     WaitForElement,
     Swipe,
     ScrollTo,
