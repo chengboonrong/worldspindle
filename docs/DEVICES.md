@@ -23,6 +23,23 @@ uv tool install fb-idb   # or: pipx install fb-idb
 
 `idb` and `idb_companion` must be on `PATH`. The runner creates a fresh simulator for each run, sets an English locale and a US keyboard, and deletes the simulator and its idb companion afterwards.
 
+## Android through Simee
+
+The SDK runner is the default. To use [Simee](https://github.com/auto-mobile-oss/simee), keep the SDK platform tools for `adb`. Install Simee and prepare a golden AVD once.
+
+```sh
+brew install kaeawc/tap/simee
+simee create ws_simee_golden --system-image "system-images;android-36.1;google_apis_playstore;arm64-v8a"
+simee boot ws_simee_golden
+simee shutdown ws_simee_golden
+```
+
+Set `runner: simee` and `avd: ws_simee_golden` in the Android actor's `config`. See the [Greeter world](../examples/greeter/world-android-simee.yaml).
+
+Use any installed image; `--install` downloads a missing one. Don't install your app on the golden: every clone inherits it, and a build signed with another key then fails `adb install` with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`.
+
+Each run boots a fresh clone. The golden stays unchanged. Teardown shuts down the clone and checks that its serial is gone from ADB. It then deletes the clone and checks that Simee no longer lists it. A cleanup failure quarantines the device and fails the run.
+
 ## Run the example
 
 The fixture apps build from source into `examples/greeter/apps/`, which Git ignores:
@@ -70,6 +87,8 @@ List device types with `xcrun simctl list devicetypes` and runtimes with `xcrun 
 Each run directory keeps `<actor>-screen.png` and `<actor>-ui.json` from just before teardown. `run.lock.json` records the app's SHA-256 and the device runtime. The cleanup record says whether the emulator exited on request, or that the simulator and its companion are gone.
 
 ## Live tests
+
+For Simee, set `WORLDSPINDLE_ANDROID_RUNNER=simee` and `WORLDSPINDLE_AVD=ws_simee_golden`.
 
 ```sh
 cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture ios_greeter_end_to_end

@@ -60,7 +60,7 @@ pub struct Settings {
 #[serde(tag = "adapter", content = "config", rename_all = "kebab-case")]
 pub enum Actor {
     SyntheticCashier(Links),
-    /// A user-supplied APK on a fresh read-only boot of an existing AVD (ADR 0006).
+    /// A user-supplied APK on a read-only AVD or a disposable clone (ADRs 0006–0007).
     AndroidApp(AndroidApp),
     /// A user-supplied simulator `.app` on a simulator created for the run (ADR 0006).
     IosApp(IosApp),
@@ -70,9 +70,23 @@ impl Actor {
         !matches!(self, Self::SyntheticCashier(_))
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AndroidRunner {
+    #[default]
+    Sdk,
+    Simee,
+}
+impl AndroidRunner {
+    fn is_sdk(&self) -> bool {
+        *self == Self::Sdk
+    }
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AndroidApp {
+    #[serde(default, skip_serializing_if = "AndroidRunner::is_sdk")]
+    pub runner: AndroidRunner,
     pub avd: String,
     /// Package-relative path to the APK.
     pub apk: String,

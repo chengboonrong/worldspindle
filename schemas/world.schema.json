@@ -102,6 +102,10 @@
               "config": {
                 "type": "object",
                 "properties": {
+                  "runner": {
+                    "enum": ["sdk", "simee"],
+                    "default": "sdk"
+                  },
                   "avd": {
                     "type": "string",
                     "pattern": "^[A-Za-z0-9_.:-]{1,128}$"

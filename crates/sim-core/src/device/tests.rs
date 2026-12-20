@@ -139,6 +139,50 @@ fn ios_screen_comes_from_the_application_frame() {
 }
 
 #[test]
+fn android_avd_name_uses_only_the_first_line() {
+    assert_eq!(android::avd_name(b"clone\nOK\n"), Some("clone"));
+    assert_eq!(android::avd_name(b" clone  \r\nOK\r\n"), Some("clone"));
+    for out in ["OK\n", "", "\nOK\n", " OK \r\nclone\r\n"] {
+        assert_eq!(android::avd_name(out.as_bytes()), None);
+    }
+}
+
+#[test]
+fn simee_deletion_requires_a_valid_list_without_the_clone() {
+    let list = br#"[{"name":"golden","platform":"android"},{"name":"clone","state":"Shutdown"}]"#;
+    assert!(matches!(
+        android::verify_deleted(list, "clone"),
+        Err(DeviceError::Tool("simee delete", _))
+    ));
+    android::verify_deleted(list, "gone").unwrap();
+    android::verify_deleted(b"[]", "clone").unwrap();
+    for bad in [
+        "",
+        "not json",
+        "{}",
+        "[{}]",
+        r#"[{"name":null}]"#,
+        r#"[["golden","Booted"]]"#,
+        r#"[{"name":"clone"}]"#,
+        r#"[{"name":"clone","state":"Shutdown"},{"name":"clone","state":"Booted"}]"#,
+    ] {
+        assert!(matches!(
+            android::verify_deleted(bad.as_bytes(), "clone"),
+            Err(DeviceError::Invalid("simee list"))
+        ));
+    }
+}
+
+#[test]
+fn missing_simee_is_a_typed_error() {
+    let empty = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        on_path("simee", empty.path().as_os_str()),
+        Err(DeviceError::Missing("simee"))
+    ));
+}
+
+#[test]
 fn ios_elements_prefer_value_then_label() {
     let json = br#"[
       {"type":"Application","AXLabel":"Greeter","AXValue":null,"AXUniqueId":null,"enabled":true,"frame":{"x":0,"y":0,"width":402,"height":874}},

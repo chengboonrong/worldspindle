@@ -1,7 +1,7 @@
 //! A simulator created for one run with `xcrun simctl`, driven through idb's
 //! accessibility API, then deleted. idb starts one companion per simulator and
 //! leaves it running, so shutdown stops the companion for this UDID.
-use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
+use super::{DeviceError as Error, Element, Frame, Result, Snapshot, on_path};
 use crate::process::output;
 use serde_json::{Value, json};
 use std::{
@@ -29,14 +29,6 @@ pub(crate) struct App {
     cancel: watch::Receiver<bool>,
 }
 
-fn on_path(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH").unwrap_or_default();
-    env::split_paths(&path)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join(name))
-        .find(|p| p.is_file())
-}
-
 impl App {
     pub async fn boot(
         spec: &sim_spec::IosApp,
@@ -47,8 +39,9 @@ impl App {
         if !cfg!(target_os = "macos") {
             return Err(Error::Missing("Xcode (iOS simulators need a macOS host)"));
         }
-        let idb = on_path("idb").ok_or(Error::Missing("idb"))?;
-        on_path("idb_companion").ok_or(Error::Missing("idb_companion"))?;
+        let path = env::var_os("PATH").unwrap_or_default();
+        let idb = on_path("idb", &path)?;
+        on_path("idb_companion", &path)?;
         let mut args = vec!["create", name, &spec.device_type];
         args.extend(spec.runtime.as_deref());
         // Not cancellable: a create killed midway may still finish in

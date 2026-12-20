@@ -1,5 +1,5 @@
-//! App actors on real runtimes: a fresh read-only boot of an Android AVD, or an
-//! iOS simulator created for the run (ADR 0006). Every tool call uses a fixed
+//! App actors on real runtimes: isolated Android emulators and iOS simulators
+//! (ADRs 0006–0007). Every tool call uses a fixed
 //! argument list and a deadline. Teardown is never cancelled.
 mod android;
 #[cfg(test)]
@@ -12,7 +12,11 @@ use crate::process::ProcError;
 use serde::Serialize;
 use serde_json::Value;
 use sim_spec::{Actor, ActorId, Direction, Selector};
-use std::path::Path;
+use std::{
+    env,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 use thiserror::Error;
 use tokio::sync::watch;
 
@@ -44,6 +48,15 @@ pub(crate) enum DeviceError {
     },
 }
 pub(crate) type Result<T> = std::result::Result<T, DeviceError>;
+
+fn on_path(name: &'static str, path: &OsStr) -> Result<PathBuf> {
+    env::split_paths(path)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(name))
+        .find(|p| p.is_file())
+        .ok_or(DeviceError::Missing(name))
+}
+
 impl DeviceError {
     /// Pairs a boot error with the result of cleaning up after it.
     pub(crate) fn after_cleanup(self, cleanup: Result<Value>) -> Self {
@@ -146,6 +159,7 @@ impl Device {
         run_dir: &Path,
         cancel: watch::Receiver<bool>,
     ) -> Result<(Self, Value)> {
+        let name = format!("worldspindle-{run}-{id}");
         match actor {
             #[cfg(test)]
             Actor::AndroidApp(a) if a.avd.starts_with("fake") => fake::Fake::boot(a),
@@ -153,6 +167,7 @@ impl Device {
                 let (app, info) = android::App::boot(
                     a,
                     &root.join(&a.apk),
+                    &name,
                     &run_dir.join(format!("{id}-emulator.log")),
                     cancel,
                 )
@@ -160,7 +175,6 @@ impl Device {
                 Ok((Self::Android(app), info))
             }
             Actor::IosApp(a) => {
-                let name = format!("worldspindle-{run}-{id}");
                 let (app, info) = ios::App::boot(a, &root.join(&a.app), &name, cancel).await?;
                 Ok((Self::Ios(app), info))
             }

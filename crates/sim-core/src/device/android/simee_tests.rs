@@ -1,0 +1,332 @@
+use super::*;
+use std::{fs, os::unix::fs::PermissionsExt};
+
+const CLONE: &str = "simee clone golden clone --created-by worldspindle";
+const BOOT: &str = "simee boot clone --timeout 2";
+const LIST: &str = "simee list --platform android --json";
+const STOP: &str = "simee shutdown clone";
+const DELETE: &str = "simee delete clone";
+const DEVICES: &str = "adb devices -l";
+const NAME: &str = "adb -s emulator-5554 emu avd name";
+const INSTALL: &str = "adb -s emulator-5554 install -r -t test.apk";
+
+const TOOL: &str = r#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+read -r mode < mode
+tool=${0##*/}
+echo "$tool $*" >> calls
+fail() { echo "$1" >&2; exit 1; }
+case "$tool $*" in
+  "simee clone "*)
+    if [ "$mode" = absent ]; then fail "clone failed"; fi
+    echo Shutdown > state
+    case "$mode" in
+      partial|partial_leak) fail "clone failed";;
+      cancel_clone)
+        touch ready
+        while [ ! -f release ]; do sleep 0.01; done;;
+    esac;;
+  "simee boot "*)
+    if [ "$mode" = early ]; then fail "boot failed"; fi
+    echo Booted > state
+    case "$mode" in
+      cancel_boot) touch ready; exec /bin/sleep 5;;
+      mid_boot|stuck) fail "boot failed";;
+    esac;;
+  "simee list --platform android --json")
+    if [ -f state ]; then
+      read -r state < state
+      printf '[{"name":"clone","state":"%s"}]\n' "$state"
+    else
+      echo '[{"name":"golden","state":"Shutdown"}]'
+    fi;;
+  "simee shutdown clone")
+    if [ "$mode" = stuck ]; then fail "shutdown failed"; fi
+    echo Shutdown > state
+    if [ "$mode" = both_fail ]; then fail "shutdown failed"; fi;;
+  "simee delete clone")
+    case "$mode" in
+      partial_leak|install_leak) exit 0;;
+      both_fail) fail "delete failed";;
+    esac
+    rm state;;
+  "adb devices -l")
+    echo "List of devices attached"
+    read -r state < state
+    if [ "$state" = Shutdown ]; then exit 0; fi
+    case "$mode" in
+      retry) echo "emulator-5556 offline";;
+      ambiguous) echo "emulator-5556 device";;
+    esac
+    echo "emulator-5554 device";;
+  "adb -s emulator-5556 emu avd name")
+    if [ "$mode" = retry ]; then exit 1; fi
+    echo clone;;
+  "adb -s emulator-5554 emu avd name")
+    case "$mode" in
+      cancel_lookup) touch ready; exec /bin/sleep 5;;
+      missing) echo golden; exit 0;;
+      retry)
+        if [ ! -f queried ]; then touch queried; echo golden; exit 0; fi;;
+    esac
+    printf 'clone\nOK\n';;
+  "adb -s emulator-5554 shell getprop sys.boot_completed") echo 1;;
+  "adb -s emulator-5554 shell settings put global "*) ;;
+  "adb -s emulator-5554 install "*)
+    case "$mode" in install|install_leak) fail "install failed";; esac;;
+  "adb -s emulator-5554 shell cmd package resolve-activity "*) echo test.app/.Main;;
+  "adb -s emulator-5554 shell getprop ro.build.version.sdk") echo 36;;
+  *) fail "unexpected command";;
+esac
+"#;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    cancel: watch::Sender<bool>,
+}
+
+impl Fixture {
+    fn new(mode: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("mode"), format!("{mode}\n")).unwrap();
+        for tool in ["simee", "adb"] {
+            let exe = dir.path().join(tool);
+            fs::write(&exe, TOOL).unwrap();
+            fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self {
+            dir,
+            cancel: watch::channel(false).0,
+        }
+    }
+
+    async fn boot(&self, boot_timeout_ms: u64) -> Result<App> {
+        let spec = AndroidApp {
+            runner: AndroidRunner::Simee,
+            avd: "golden".into(),
+            apk: "test.apk".into(),
+            package: "test.app".into(),
+            boot_timeout_ms,
+        };
+        let dir = self.dir.path();
+        let cancel = self.cancel.subscribe();
+        let android = Android::with_adb(dir.join("adb"), cancel.clone());
+        App::boot_with_tools(
+            &spec,
+            Path::new(&spec.apk),
+            "clone",
+            &dir.join("log"),
+            cancel,
+            android,
+            Some(dir.join("simee")),
+        )
+        .await
+        .map(|(app, _)| app)
+    }
+
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.path().join("calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn cancelled_boot(&self) -> Error {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(self.boot(2000), self.cancel_when_ready()).0
+        })
+        .await
+        .unwrap()
+        .err()
+        .expect("boot should be cancelled")
+    }
+
+    async fn cancel_when_ready(&self) {
+        let dir = self.dir.path();
+        while !dir.join("ready").exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        self.cancel.send(true).unwrap();
+        fs::write(dir.join("release"), "").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn teardown_checks_disconnect_before_delete_even_when_cancelled() {
+    let f = Fixture::new("ok");
+    let app = f.boot(2000).await.unwrap();
+    let before = f.calls().len();
+    f.cancel.send(true).unwrap();
+    app.shutdown().await.unwrap();
+    assert_eq!(&f.calls()[before..], [LIST, STOP, DEVICES, DELETE, LIST]);
+}
+
+#[tokio::test]
+async fn absent_clone_needs_no_cleanup() {
+    let f = Fixture::new("ok");
+    let app = f.boot(2000).await.unwrap();
+    fs::remove_file(f.dir.path().join("state")).unwrap();
+    let before = f.calls().len();
+    app.shutdown().await.unwrap();
+    assert_eq!(&f.calls()[before..], [LIST]);
+}
+
+#[tokio::test]
+async fn cancellation_after_clone_only_deletes() {
+    let f = Fixture::new("cancel_clone");
+    assert!(matches!(f.cancelled_boot().await, Error::Cancelled));
+    assert_eq!(f.calls(), [CLONE, DELETE, LIST]);
+}
+
+#[tokio::test]
+async fn cancelled_boot_stops_the_emulator_left_by_the_cli() {
+    let f = Fixture::new("cancel_boot");
+    assert!(matches!(f.cancelled_boot().await, Error::Cancelled));
+    assert_eq!(f.calls(), [CLONE, BOOT, LIST, STOP, LIST, DELETE, LIST]);
+}
+
+#[tokio::test]
+async fn failed_boot_only_stops_a_running_clone_and_rechecks_state() {
+    for (mode, expected) in [
+        ("early", vec![CLONE, BOOT, LIST, LIST, DELETE, LIST]),
+        (
+            "mid_boot",
+            vec![CLONE, BOOT, LIST, STOP, LIST, DELETE, LIST],
+        ),
+    ] {
+        let f = Fixture::new(mode);
+        assert!(
+            matches!(f.boot(2000).await, Err(Error::Tool("simee boot", msg)) if msg.contains("boot failed"))
+        );
+        assert_eq!(f.calls(), expected);
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_stop_preserves_both_failures_and_never_deletes() {
+    let f = Fixture::new("stuck");
+    assert!(
+        matches!(f.boot(2000).await, Err(Error::Leaked { boot, cleanup })
+        if matches!(*boot, Error::Tool("simee boot", _))
+            && cleanup.contains("shutdown failed") && cleanup.contains("could not confirm Shutdown"))
+    );
+    assert_eq!(f.calls(), [CLONE, BOOT, LIST, STOP, LIST]);
+}
+
+#[tokio::test]
+async fn shutdown_and_delete_errors_are_both_reported() {
+    let f = Fixture::new("both_fail");
+    let app = f.boot(2000).await.unwrap();
+    assert!(matches!(app.shutdown().await, Err(Error::Tool(_, msg))
+        if msg.contains("shutdown failed") && msg.contains("delete failed")));
+}
+
+#[tokio::test]
+async fn failed_install_stops_verifies_and_deletes_or_quarantines() {
+    for mode in ["install", "install_leak"] {
+        let f = Fixture::new(mode);
+        let err = f.boot(2000).await.err().unwrap();
+        if mode == "install" {
+            assert!(matches!(err, Error::Tool("adb install", _)));
+        } else {
+            assert!(matches!(err, Error::Leaked { boot, cleanup }
+                if matches!(*boot, Error::Tool("adb install", _)) && cleanup.contains("still listed")));
+        }
+        let calls = f.calls();
+        assert_eq!(
+            &calls[calls.len() - 6..],
+            [INSTALL, LIST, STOP, DEVICES, DELETE, LIST]
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_clone_deletes_only_a_listed_clone() {
+    for mode in ["absent", "partial", "partial_leak"] {
+        let f = Fixture::new(mode);
+        let err = f.boot(2000).await.err().unwrap();
+        if mode == "partial_leak" {
+            assert!(matches!(err, Error::Leaked { boot, cleanup }
+                if matches!(*boot, Error::Tool("simee clone", _)) && cleanup.contains("still listed")));
+        } else {
+            assert!(matches!(err, Error::Tool("simee clone", msg) if msg.contains("clone failed")));
+        }
+        if mode == "absent" {
+            assert_eq!(f.calls(), [CLONE, LIST]);
+        } else {
+            assert_eq!(f.calls(), [CLONE, LIST, DELETE, LIST]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn serial_lookup_retries_no_match_and_skips_offline_emulators() {
+    let f = Fixture::new("retry");
+    let app = f.boot(2000).await.unwrap();
+    let other = "adb -s emulator-5556 emu avd name";
+    assert_eq!(
+        &f.calls()[..8],
+        [CLONE, BOOT, DEVICES, other, NAME, DEVICES, other, NAME]
+    );
+    assert_eq!(app.serial, "emulator-5554");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ambiguous_serial_fails_without_retry() {
+    let f = Fixture::new("ambiguous");
+    assert!(matches!(
+        f.boot(2000).await,
+        Err(Error::Tool("adb emu avd name", _))
+    ));
+    assert_eq!(
+        f.calls(),
+        [
+            CLONE,
+            BOOT,
+            DEVICES,
+            "adb -s emulator-5556 emu avd name",
+            NAME,
+            LIST,
+            STOP,
+            LIST,
+            DELETE,
+            LIST
+        ]
+    );
+}
+
+#[tokio::test]
+async fn no_matching_serial_at_deadline_is_a_lookup_error() {
+    let f = Fixture::new("missing");
+    assert!(matches!(
+        f.boot(350).await,
+        Err(Error::Tool("adb emu avd name", _))
+    ));
+    assert_eq!(
+        f.calls(),
+        [
+            CLONE,
+            "simee boot clone --timeout 1",
+            DEVICES,
+            NAME,
+            LIST,
+            STOP,
+            LIST,
+            DELETE,
+            LIST
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_name_lookup_stops_the_clone() {
+    let f = Fixture::new("cancel_lookup");
+    assert!(matches!(f.cancelled_boot().await, Error::Cancelled));
+    assert_eq!(
+        f.calls(),
+        [CLONE, BOOT, DEVICES, NAME, LIST, STOP, LIST, DELETE, LIST]
+    );
+}

@@ -7,6 +7,7 @@
 //!   simulator device type.
 //! - `android_*` needs ANDROID_HOME with build-tools 35.0.0, platform 35 and an
 //!   AVD. `WORLDSPINDLE_AVD` overrides its name (default `worldspindle_phone`).
+//!   Set `WORLDSPINDLE_ANDROID_RUNNER=simee` to clone a Simee golden AVD.
 //! - `WORLDSPINDLE_BOOT_TIMEOUT_MS` raises the boot limit for slow hosts.
 //! - `WORLDSPINDLE_RUNS_DIR` keeps run directories there instead of in the
 //!   temporary package, so CI can upload them.
@@ -37,6 +38,12 @@ fn package(app_src: &str, app: &str) -> tempfile::TempDir {
     }
     for world in ["world-android.yaml", "world-ios.yaml", "world-both.yaml"] {
         let mut text = fs::read_to_string(src.join(world)).unwrap();
+        if env::var("WORLDSPINDLE_ANDROID_RUNNER").as_deref() == Ok("simee") {
+            text = text.replace(
+                "avd: worldspindle_phone",
+                "runner: simee\n      avd: worldspindle_phone",
+            );
+        }
         if let Ok(avd) = env::var("WORLDSPINDLE_AVD") {
             text = text.replace("avd: worldspindle_phone", &format!("avd: {avd}"));
         }
@@ -106,7 +113,17 @@ fn check_pass(report: &Value, actors: &[&str]) {
     assert_eq!(report["status"], "PASS", "{}", summary(report));
     assert_eq!(report["manifest"]["fidelity"], "real-runtime");
     for actor in actors {
-        assert!(report["manifest"]["runtimes"][actor].is_object(), "{actor}");
+        let runtime = &report["manifest"]["runtimes"][actor];
+        assert!(runtime.is_object(), "{actor}");
+        if runtime["platform"] == "android"
+            && env::var("WORLDSPINDLE_ANDROID_RUNNER").as_deref() == Ok("simee")
+        {
+            let run = report["run_id"].as_str().unwrap();
+            assert_eq!(runtime["runner"], "simee");
+            assert_eq!(runtime["golden"], runtime["avd"]);
+            assert_eq!(runtime["clone"], format!("worldspindle-{run}-{actor}"));
+            assert_eq!(runtime["read_only"], true);
+        }
         assert!(report["artifacts"][format!("{actor}-screen.png")].is_string());
         assert!(report["artifacts"][format!("{actor}-ui.json")].is_string());
     }
