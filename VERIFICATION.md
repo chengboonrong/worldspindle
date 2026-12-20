@@ -277,3 +277,30 @@ Left as documented limits: Android permissions on emulators with several users, 
 Mutations caught: dropping the iOS camera/notifications check, the runtime-section bound in the `dumpsys` parser, the widened selector text, the runner's `permit` call, and the fake's undeclared-permission error.
 
 Not verified: permissions other than `location` on devices (the mappings follow each platform's documented names); notifications on Android API 32 and earlier, where `POST_NOTIFICATIONS` does not exist; dialog labels in other OS versions or languages. A pre-existing Simee unit test, `no_matching_serial_at_deadline_is_a_lookup_error`, failed 4 of 20 runs on `main` and 1 of 20 here; it is unrelated to this change.
+
+
+# MVP · A real Flutter app · 21 December 2026
+
+The owner's first real-app trial: a private Flutter shop app (Flutter 3.47.9, debug builds) against its local Supabase stack, with phone sign-in through the stack's fixed test number. The scenarios stay outside this public repo. Each fix below came from a step that failed on a device; ADR 0009 lists them.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 129 passed, 0 failed, 4 ignored (live device tests) |
+| Shop `sign_in` | PASS on an iOS 27.0 simulator and on Android API 36.1 through Simee |
+| Shop `sign_in_wrong_code_negative` | Fails as expected on both: the app shows its wrong-code message and no profile |
+| Shop `order_ios`, `order_android` | PASS on both: three beads, save, checkout, place order, confirmation shown. Each run added one order to the local database (RM 44.00, `pending_payment`, the typed delivery details) |
+| `ios_greeter_end_to_end` | Passed in the final run. An earlier run failed once in `clear`: `clear_name` took 20.0 s against its 20 s limit |
+| `android_greeter_end_to_end` through Simee | Passed |
+
+Mutations caught by the new tests: tapping without waiting for a still frame (tap at `y` 55 instead of 25), tapping an empty frame (tap at 0, 0), and treating an empty frame as visible.
+
+Measured cost: each tap reads the tree once more. The iOS Greeter's `clear_name`, run alternately on `main` and this branch on the same loaded host, took 9.3 s and 12.9 s on `main`, and 11.0 s and 16.2 s here.
+
+Found outside Worldspindle:
+- The Godot game tried first exposes no accessibility elements at all, so it cannot be driven by selectors.
+- A debug Flutter build rendering with Impeller (OpenGLES) never drew a frame on Simee's emulator GPU. With Impeller off in the test build's manifest it drew in 5.4 s. The app's own repository was not changed.
+- On iOS, typed text was not autocorrected in the cases tried, so the simulator's autocorrect setting is left alone.
+
+Not verified: iOS native multi-line fields (idb may call them `TextArea`, which is not treated as a text field), the keyboard covering a field (scenarios close it first), and the Android dump retry against a dump that stays empty.

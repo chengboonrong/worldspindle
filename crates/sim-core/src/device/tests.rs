@@ -40,6 +40,20 @@ fn visibility_depends_on_the_unrounded_center() {
     assert!(screen.contains_center(row));
     assert!(!screen.contains_center(Frame { y: 210.0, ..row }));
     assert!(!screen.contains_center(Frame { x: -41.0, ..row }));
+    let empty = Frame {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    };
+    assert!(
+        !screen.contains_center(Frame {
+            x: 10.0,
+            y: 20.0,
+            ..empty
+        }),
+        "an empty frame at the screen's corner is off-screen"
+    );
 }
 
 #[test]
@@ -387,5 +401,121 @@ fn ios_cannot_set_camera_or_notifications() {
     ] {
         assert_eq!(ios::privacy_service(p).is_some(), p.on_ios(), "{p:?}");
         assert!(!android::permission_names(p).is_empty(), "{p:?}");
+    }
+}
+
+fn by_text(s: &str) -> Selector {
+    Selector {
+        id: None,
+        text: Some(s.into()),
+    }
+}
+
+#[test]
+fn text_selectors_match_one_whole_line_of_text_or_label() {
+    let tab = Element {
+        id: None,
+        text: Some("Orders\nTab 4 of 5".into()),
+        label: None,
+        editable: false,
+        enabled: true,
+        frame: Frame {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        },
+    };
+    assert!(tab.matches(&by_text("Orders")));
+    assert!(tab.matches(&by_text("Tab 4 of 5")));
+    for miss in ["Tab 4", "Orders Tab 4 of 5", "orders", ""] {
+        assert!(!tab.matches(&by_text(miss)), "{miss}");
+    }
+    let field = Element {
+        text: Some("0123456789".into()),
+        label: Some("Phone".into()),
+        editable: true,
+        ..tab
+    };
+    assert!(
+        field.matches(&by_text("Phone")),
+        "a filled field keeps its label"
+    );
+    assert!(field.matches(&by_text("0123456789")));
+    assert!(
+        !field.matches(&Selector {
+            id: Some("Phone".into()),
+            text: None
+        }),
+        "a label never matches an id selector"
+    );
+}
+
+#[test]
+fn ios_fields_keep_their_label_behind_a_value() {
+    let json = br#"[
+      {"type":"StaticText","AXLabel":"Phone","AXValue":null,"enabled":true,"frame":{"x":0,"y":0,"width":10,"height":10}},
+      {"type":"TextField","AXLabel":"Phone","AXValue":"0123","enabled":true,"frame":{"x":0,"y":20,"width":10,"height":10}},
+      {"type":"SecureTextField","AXLabel":"Password","AXValue":null,"enabled":true,"frame":{"x":0,"y":40,"width":10,"height":10}},
+      {"type":"Button","AXLabel":"Home\nTab 1 of 5","AXValue":null,"enabled":true,"frame":{"x":0,"y":60,"width":10,"height":10}}
+    ]"#;
+    let rows = ios::parse(json).unwrap().elements;
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|e| (e.text.as_deref(), e.label.as_deref(), e.editable))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (Some("Phone"), None, false),
+            (Some("0123"), Some("Phone"), true),
+            (Some("Password"), None, true),
+            (Some("Home\nTab 1 of 5"), None, false),
+        ]
+    );
+}
+
+#[test]
+fn android_flutter_fields_are_named_by_their_hint() {
+    let xml = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node text="" resource-id="" class="android.widget.FrameLayout" content-desc="" enabled="true" bounds="[0,0][720,1280]">
+    <node text="" resource-id="" class="android.view.View" content-desc="WhatsApp number" hint="" enabled="true" bounds="[48,208][672,256]" />
+    <node text="" resource-id="" class="android.widget.EditText" content-desc="" hint="WhatsApp number" enabled="true" bounds="[312,288][672,398]" />
+    <node text="0123" resource-id="" class="android.widget.EditText" content-desc="" hint="Phone" enabled="true" bounds="[48,400][672,500]" />
+    <node text="" resource-id="" class="android.widget.ImageView" content-desc="Home&#10;Tab 1 of 5" enabled="true" bounds="[32,1104][163,1232]" />
+    <node text="" resource-id="" class="android.widget.EditText" content-desc="" hint="" enabled="true" bounds="[0,600][10,610]" />
+    <node text="" resource-id="" class="android.widget.EditText" content-desc="Email" hint="you@example.com" enabled="true" bounds="[0,700][10,710]" />
+  </node>
+</hierarchy>"#;
+    let rows = android::parse(xml.as_bytes()).unwrap().elements;
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|e| (e.text.as_deref(), e.label.as_deref(), e.editable))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (Some("WhatsApp number"), None, false),
+            (Some("WhatsApp number"), None, true),
+            (Some("0123"), Some("Phone"), true),
+            (Some("Home\nTab 1 of 5"), None, false),
+            (Some("Email"), Some("you@example.com"), true),
+        ],
+        "an unnamed field without an id is skipped"
+    );
+    assert!(rows[3].matches(&by_text("Home")));
+}
+
+#[test]
+fn android_keyboard_state_needs_the_exact_flag() {
+    assert!(android::input_shown("      mInputShown=true\n"));
+    for no in [
+        "",
+        "      mInputShown=false\n",
+        "mInputShown=truely",
+        "xmInputShown=true",
+    ] {
+        assert!(!android::input_shown(no), "{no}");
     }
 }

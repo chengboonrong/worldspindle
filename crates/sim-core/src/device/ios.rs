@@ -398,13 +398,19 @@ pub(super) fn parse(json: &[u8]) -> Result<Snapshot> {
     let mut out = Vec::new();
     for row in &rows {
         let id = text(&row["AXUniqueId"]);
-        let label = text(&row["AXValue"]).or_else(|| text(&row["AXLabel"]));
-        if id.is_none() && label.is_none() {
+        let label = text(&row["AXLabel"]);
+        let shown = text(&row["AXValue"]).or_else(|| label.clone());
+        if id.is_none() && shown.is_none() {
             continue;
         }
         out.push(Element {
             id,
-            text: label,
+            label: label.filter(|l| Some(l) != shown.as_ref()),
+            text: shown,
+            editable: matches!(
+                row["type"].as_str(),
+                Some("TextField" | "SecureTextField" | "SearchField" | "TextView")
+            ),
             enabled: row["enabled"].as_bool().unwrap_or(false),
             frame: frame(row).ok_or(Error::Invalid("idb frame"))?,
         });

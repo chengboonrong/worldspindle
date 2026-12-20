@@ -1162,9 +1162,9 @@ async fn press_back_reaches_the_app() {
 async fn clear_text_rejects_an_ambiguous_target() {
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}
-  - {id: clear, action: {actor: phone, operation: clear_text, selector: {id: greet}}}
+  - {id: clear, action: {actor: phone, operation: clear_text, selector: {id: name}}}
 "#;
-    let (_dir, p) = app_world("fake-twin", steps);
+    let (_dir, p) = app_world("fake-twin-field", steps);
     let (_tmp, _tx, r) = setup(&p);
     let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
     assert_eq!(rep.status, Status::Error);
@@ -1302,4 +1302,73 @@ async fn expected_ambiguity_passes_without_errors() {
     let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
     assert_eq!(rep.status, Status::Pass);
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+}
+
+#[tokio::test]
+async fn taps_wait_for_the_element_to_stop_moving_and_show_up() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: greet, action: {actor: phone, operation: tap, selector: {id: greet}}}
+"#;
+    for kind in ["fake-slide", "fake-offscreen"] {
+        let (_dir, p) = app_world(kind, steps);
+        let (_tmp, _tx, r) = setup(&p);
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.steps[1]["outcome"], "ok", "{kind}");
+        assert_eq!(
+            rep.cleanup[0]["device"]["log"],
+            json!(["launch", "tap 50 25"]),
+            "{kind}: the tap lands where greet settles"
+        );
+    }
+}
+
+#[tokio::test]
+async fn typing_into_something_that_is_not_a_field_finds_nothing() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: type, action: {actor: phone, operation: type_text, selector: {id: greet}, text: Ada, timeout_ms: 300}}
+"#;
+    let (_dir, p) = app_world("fake", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Timeout);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch"]),
+        "nothing is tapped"
+    );
+}
+
+#[test]
+fn typing_selects_the_field_over_a_heading_with_its_label() {
+    let element = |editable| Element {
+        id: None,
+        text: Some("WhatsApp number".into()),
+        label: None,
+        editable,
+        enabled: true,
+        frame: crate::device::Frame {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        },
+    };
+    let selector = Selector {
+        id: None,
+        text: Some("WhatsApp number".into()),
+    };
+    let both = [element(false), element(true)];
+    assert!(matches!(
+        unique(&both, &selector, false),
+        Err(DeviceError::Ambiguous(2))
+    ));
+    assert!(unique(&both, &selector, true).unwrap().unwrap().editable);
+    assert_eq!(unique(&both[..1], &selector, true).unwrap(), None);
+    let two_fields = [element(true), element(true)];
+    assert!(matches!(
+        unique(&two_fields, &selector, true),
+        Err(DeviceError::Ambiguous(2))
+    ));
 }

@@ -1,7 +1,9 @@
 //! An in-memory Greeter for runner tests. An `android-app` actor whose AVD name
 //! starts with `fake` boots one. `fake-noboot` fails to boot, `fake-twin` shows
-//! two `greet` buttons, `fake-list` adds 30 scrollable rows,
+//! two `greet` buttons, `fake-twin-field` two `name` fields, `fake-list` adds 30 scrollable rows,
 //! `fake-lag` shows half of the typed name in the next two reads,
+//! `fake-slide` moves `greet` into place over the first three reads after launch,
+//! `fake-offscreen` shows it with an empty frame in those reads instead,
 //! `fake-noscreen` never reports a screen frame once launched,
 //! `fake-nolog` fails to read the action log,
 //! `fake-stuck` never finishes shutting down, and
@@ -34,6 +36,8 @@ struct State {
     cursor: usize,
     /// `fake-lag`: what the next reads show instead of `name`, and how many.
     stale: Option<(String, u8)>,
+    /// `fake-slide`: reads left before `greet` stops moving.
+    slide: u8,
     name: String,
     greeting: String,
     offset: i64,
@@ -44,6 +48,8 @@ fn element(id: &str, text: &str, y: f64) -> Element {
     Element {
         id: Some(id.into()),
         text: (!text.is_empty()).then(|| text.into()),
+        label: None,
+        editable: id == "name",
         enabled: true,
         frame: Frame {
             x: 0.0,
@@ -93,6 +99,11 @@ impl Fake {
         let mut s = self.state.borrow_mut();
         *s = State {
             launched: true,
+            slide: if matches!(self.kind.as_str(), "fake-slide" | "fake-offscreen") {
+                3
+            } else {
+                0
+            },
             log: std::mem::take(&mut s.log),
             ..Default::default()
         };
@@ -120,13 +131,30 @@ impl Fake {
                 elements: vec![],
             };
         }
+        let mut greet = element("greet", "Greet", 20.0);
+        if s.slide > 0 {
+            if self.kind == "fake-offscreen" {
+                greet.frame = Frame {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                };
+            } else {
+                greet.frame.y += 10.0 * f64::from(s.slide);
+            }
+        }
+        s.slide = s.slide.saturating_sub(1);
         let mut out = vec![
             element("name", &name, 0.0),
-            element("greet", "Greet", 20.0),
+            greet,
             element("greeting", &s.greeting, 40.0),
         ];
         if self.kind == "fake-twin" {
             out.push(element("greet", "Greet", 60.0));
+        }
+        if self.kind == "fake-twin-field" {
+            out.push(element("name", "", 60.0));
         }
         if self.kind == "fake-list" {
             for i in 0..30 {
