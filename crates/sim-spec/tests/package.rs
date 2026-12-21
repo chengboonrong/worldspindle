@@ -542,12 +542,27 @@ fn tap_expect_change_defaults_to_false_and_accepts_booleans() {
     ] {
         let case = APP_CASE
             .replace("{who: Ada}", "{who: Ada, check: true}")
-            .replace("operation: tap", &format!("operation: tap{field}"));
+            .replace(
+                "operation: tap",
+                &format!("operation: tap, timeout_ms: 5000{field}"),
+            );
         let p = app_package(APP_WORLD, &case).unwrap();
         let Primitive::Action(a) = &p.scenarios["case"].steps[2].primitive else {
             panic!("action")
         };
         assert_eq!(a.expect_change, expected, "{field}");
+    }
+}
+
+#[test]
+fn expect_change_needs_room_for_both_change_windows() {
+    for timeout in ["", ", timeout_ms: 4999"] {
+        let case = APP_CASE.replace(
+            "operation: tap",
+            &format!("operation: tap, expect_change: true{timeout}"),
+        );
+        let err = app_package(APP_WORLD, &case).unwrap_err().to_string();
+        assert!(err.contains("at least 5000"), "{timeout:?}: {err}");
     }
 }
 

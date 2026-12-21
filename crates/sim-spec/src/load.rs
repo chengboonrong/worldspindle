@@ -456,6 +456,11 @@ impl Parser<'_> {
                     !a.expect_change || a.operation == Operation::Tap,
                     "expect_change is only for tap",
                 )?;
+                // Two 2 s change windows plus the reads around them.
+                check(
+                    !a.expect_change || a.timeout_ms >= 5000,
+                    "expect_change needs timeout_ms of at least 5000",
+                )?;
                 if a.operation.is_ui() {
                     check(a.args.is_none(), "UI operations do not take args")?;
                     if matches!(a.operation, Operation::Swipe | Operation::ScrollTo) {

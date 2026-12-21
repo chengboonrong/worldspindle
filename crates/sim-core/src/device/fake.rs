@@ -4,6 +4,7 @@
 //! `fake-noboot` fails to boot, `fake-twin` shows
 //! two `greet` buttons, `fake-twin-field` two `name` fields, `fake-list` adds 30 scrollable rows,
 //! `fake-keyboard` covers a scrollable city field, `fake-pinned` keeps it in place,
+//! `fake-overshoot` scrolls it three times as far as each swipe,
 //! `fake-lag` shows half of the typed name in the next two reads,
 //! `fake-deaf` ignores the first tap on `greet` after launch,
 //! `fake-dead` ignores every tap on `greet`,
@@ -167,7 +168,10 @@ impl Fake {
         Ok(())
     }
     fn has_city(&self) -> bool {
-        matches!(self.kind.as_str(), "fake-keyboard" | "fake-pinned")
+        matches!(
+            self.kind.as_str(),
+            "fake-keyboard" | "fake-pinned" | "fake-overshoot"
+        )
     }
     pub fn snapshot(&self) -> Snapshot {
         let screen = Frame {
@@ -245,6 +249,10 @@ impl Fake {
         } else if self.kind == "fake-keyboard" && y1 < KEYBOARD_Y && y2 < KEYBOARD_Y {
             let mut s = self.state.borrow_mut();
             s.offset = (s.offset + y1 - y2).clamp(0, CITY_Y);
+        } else if self.kind == "fake-overshoot" && y1 < KEYBOARD_Y && y2 < KEYBOARD_Y {
+            // Momentum carries the content three times as far as the finger.
+            let mut s = self.state.borrow_mut();
+            s.offset = (s.offset + 3 * (y1 - y2)).clamp(0, CITY_Y + 100);
         }
         Ok(())
     }
@@ -256,7 +264,9 @@ impl Fake {
                 s.focused = Some(Field::Name);
                 s.cursor = 0;
             }
+            // A tap off the top of the screen reaches nothing.
             _ if self.has_city()
+                && y >= 0
                 && y == CITY_Y + 5 - s.offset
                 && (s.focused.is_none() || y < KEYBOARD_Y) =>
             {

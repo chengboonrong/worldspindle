@@ -1084,7 +1084,7 @@ impl Ctx<'_> {
                 (Operation::PressBack, _, _) => device.press_back().await,
                 (Operation::Swipe, selector, Some(direction)) => {
                     let frame = match selector {
-                        Some(s) => find_still(&device, s, false).await?.frame,
+                        Some(s) => find_still(&device, s, false).await?.0.frame,
                         None => screen_snapshot(&device).await?.0,
                     };
                     let (from, to) = frame.swipe(direction);
@@ -1095,9 +1095,10 @@ impl Ctx<'_> {
                 }
                 (Operation::Tap | Operation::TypeText, Some(s), _) => {
                     let field = a.operation == Operation::TypeText;
-                    let center = uncover(&device, s, field).await?.center();
+                    let (target, snapshot) = uncover(&device, s, field).await?;
+                    let center = target.center();
                     let before = if a.operation == Operation::Tap && a.expect_change {
-                        Some(device.elements().await?)
+                        Some(settled(&device, snapshot.elements).await?)
                     } else {
                         None
                     };
@@ -1113,12 +1114,14 @@ impl Ctx<'_> {
                     }
                     if let Some(text) = &a.text {
                         device.type_text(text).await?;
+                        // Typing lands after the tool returns; finish once it shows.
+                        settled_text(&device, s).await?;
                     }
                     Ok(())
                 }
                 (Operation::ClearText, Some(s), _) => {
                     device
-                        .tap(uncover(&device, s, true).await?.center())
+                        .tap(uncover(&device, s, true).await?.0.center())
                         .await?;
                     clear(&device, s).await
                 }
@@ -1184,9 +1187,19 @@ async fn find(
     selector: &Selector,
     fields: bool,
 ) -> crate::device::Result<Element> {
+    Ok(find_in(device, selector, fields).await?.0)
+}
+
+/// `find`, with the read the match came from.
+async fn find_in(
+    device: &Device,
+    selector: &Selector,
+    fields: bool,
+) -> crate::device::Result<(Element, crate::device::Snapshot)> {
     loop {
-        if let Some(e) = unique(&device.elements().await?, selector, fields)? {
-            return Ok(e.clone());
+        let snapshot = device.snapshot().await?;
+        if let Some(e) = unique(&snapshot.elements, selector, fields)? {
+            return Ok((e.clone(), snapshot));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -1200,57 +1213,97 @@ async fn find_still(
     device: &Device,
     selector: &Selector,
     fields: bool,
-) -> crate::device::Result<Element> {
+) -> crate::device::Result<(Element, crate::device::Snapshot)> {
     let mut last = find(device, selector, fields).await?;
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let now = find(device, selector, fields).await?;
+        let (now, snapshot) = find_in(device, selector, fields).await?;
         if now.frame == last.frame && now.frame.has_area() {
+            return Ok((now, snapshot));
+        }
+        last = now;
+    }
+}
+
+/// Swipes the content up while the on-screen keyboard covers the target, and
+/// back down if a swipe carried it off the top. The swipes stay in the app,
+/// and the target is located again after each one.
+async fn uncover(
+    device: &Device,
+    selector: &Selector,
+    fields: bool,
+) -> crate::device::Result<(Element, crate::device::Snapshot)> {
+    let mut swiped = false;
+    for attempt in 0..=3 {
+        let (element, snapshot) = find_still(device, selector, fields).await?;
+        let keyboard = snapshot.covering_keyboard(&element);
+        // Scrolling keeps going after the finger lifts, so only a swipe can
+        // leave the target off screen.
+        let off = swiped
+            && snapshot
+                .screen
+                .is_some_and(|screen| !screen.contains_center(element.frame));
+        if keyboard.is_none() && !off {
+            return Ok((element, snapshot));
+        }
+        let screen = snapshot.screen.ok_or(DeviceError::Covered)?;
+        let (x, y) = (screen.center().0.round(), element.frame.center().1);
+        let (start, end) = match keyboard {
+            Some(keyboard) => {
+                // The first key can start a few points below the keyboard's edge.
+                let start = keyboard.y.floor() - 12.0;
+                let travel = y - keyboard.y + 2.0 * element.frame.height;
+                (start, (start - travel.ceil()).max(screen.y.floor() + 1.0))
+            }
+            None if y < screen.y => {
+                // Start a quarter down, clear of the status bar, and bring the
+                // target to a third of the way down.
+                let start = (screen.y + screen.height / 4.0).floor();
+                let bottom = snapshot.keyboard.map_or(screen.y + screen.height, |k| k.y);
+                let travel = screen.y + screen.height / 3.0 - y;
+                (start, (start + travel.ceil()).min(bottom.floor() - 12.0))
+            }
+            None => break,
+        };
+        if attempt == 3 || start == end || (keyboard.is_some() && end > start) {
+            break;
+        }
+        device
+            .swipe((x as i64, start as i64), (x as i64, end as i64))
+            .await?;
+        swiped = true;
+    }
+    Err(DeviceError::Covered)
+}
+
+/// Polls until two reads 250 ms apart show the same elements, so a change
+/// after a tap is not an animation that was already running.
+async fn settled(device: &Device, mut last: Vec<Element>) -> crate::device::Result<Vec<Element>> {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = device.elements().await?;
+        if now == last {
             return Ok(now);
         }
         last = now;
     }
 }
 
-/// Keep the swipe in the app and re-locate the target after each scroll.
-async fn uncover(
-    device: &Device,
-    selector: &Selector,
-    fields: bool,
-) -> crate::device::Result<Element> {
-    for attempt in 0..=3 {
-        let element = find_still(device, selector, fields).await?;
-        let snapshot = device.snapshot().await?;
-        let Some(keyboard) = snapshot.covering_keyboard(&element) else {
-            return Ok(element);
-        };
-        let screen = snapshot.screen.ok_or(DeviceError::Covered)?;
-        let x = screen.center().0.round() as i64;
-        // The first key can start a few points below the keyboard's edge.
-        let start = keyboard.y.floor() - 12.0;
-        let travel = element.frame.center().1 - keyboard.y + 2.0 * element.frame.height;
-        let end = (start - travel.ceil()).max(screen.y.floor() + 1.0);
-        if attempt == 3 || end >= start {
-            break;
-        }
-        device.swipe((x, start as i64), (x, end as i64)).await?;
-    }
-    Err(DeviceError::Covered)
-}
-
 const CHANGE_WINDOW: Duration = Duration::from_secs(2);
 
+/// Whether the elements differ from `before` within the window. A read in
+/// flight always finishes, so a slow read cannot end the window unread.
 async fn wait_for_change(device: &Device, before: &[Element]) -> crate::device::Result<bool> {
-    tokio::time::timeout(CHANGE_WINDOW, async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if device.elements().await? != before {
-                return Ok(true);
-            }
+    let deadline = tokio::time::Instant::now() + CHANGE_WINDOW;
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if device.elements().await? != before {
+            return Ok(true);
         }
-    })
-    .await
-    .unwrap_or(Ok(false))
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+    }
 }
 
 /// Polls until a dump has the screen frame, which it can lack mid-transition,
