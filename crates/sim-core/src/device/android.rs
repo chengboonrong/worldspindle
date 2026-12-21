@@ -16,19 +16,24 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     env,
+    ffi::OsString,
     net::TcpListener,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use tokio::{
-    process::Child,
+    process::{Child, Command},
     sync::watch,
     time::{Instant, sleep},
 };
 
 const SMALL: u64 = 64 * 1024;
+const SDK_PORTS: RangeInclusive<u16> = 5554..=5616;
+const SIMEE_PORTS: &str = "5618-5680";
+
 fn adb_err(step: &'static str) -> impl FnOnce(AndroidError) -> Error {
     move |e| match e {
         AndroidError::Cancelled => Error::Cancelled,
@@ -441,7 +446,19 @@ async fn wait_for_disconnect(android: &Android, serial: &str) -> Result<()> {
     ))
 }
 
+fn simee_ports(user: Option<OsString>) -> OsString {
+    // ponytail: A user range overlapping 5554-5616 can still race an SDK boot.
+    user.unwrap_or_else(|| SIMEE_PORTS.into())
+}
+
 impl Simee {
+    fn command(&self, android: &Android) -> Command {
+        let mut cmd = android.command(&self.exe);
+        let ports = simee_ports(env::var_os("SIMEE_EMU_PORTS"));
+        cmd.env("SIMEE_EMU_PORTS", ports);
+        cmd
+    }
+
     // Clone and cleanup must finish even when the run is cancelled.
     async fn run_uncancelled(
         &self,
@@ -449,7 +466,7 @@ impl Simee {
         step: &'static str,
         args: &[&str],
     ) -> Result<Vec<u8>> {
-        let mut cmd = android.command(&self.exe);
+        let mut cmd = self.command(android);
         cmd.args(args);
         output(cmd, 4 * 1024 * 1024, Duration::from_secs(60), None)
             .await
@@ -499,7 +516,7 @@ impl Simee {
         let timeout = Duration::from_millis(timeout_ms);
         let deadline = Instant::now() + timeout;
         let seconds = timeout_ms.div_ceil(1000).to_string();
-        let mut cmd = android.command(&self.exe);
+        let mut cmd = self.command(android);
         cmd.args(["boot", &self.name, "--timeout", &seconds]);
         output(cmd, SMALL, timeout, Some(cancel.clone()))
             .await
@@ -690,7 +707,7 @@ fn free_port(taken: &[String]) -> Result<ReservedPort> {
 
 fn reserve_port(taken: &[String], can_bind: impl Fn(u16) -> bool) -> Result<ReservedPort> {
     let mut reserved = reserved_ports();
-    let port = (5554..=5680)
+    let port = SDK_PORTS
         .step_by(2)
         .find(|&p| {
             !reserved.contains(&p)

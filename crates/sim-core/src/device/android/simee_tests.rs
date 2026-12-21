@@ -30,6 +30,7 @@ case "$tool $*" in
         while [ ! -f release ]; do sleep 0.01; done;;
     esac;;
   "simee boot "*)
+    printf '%s' "${SIMEE_EMU_PORTS-}" > boot_ports
     if [ "$mode" = early ]; then fail "boot failed"; fi
     echo Booted > state
     case "$mode" in
@@ -176,6 +177,25 @@ impl Fixture {
         self.cancel.send(true).unwrap();
         fs::write(dir.join("release"), "").unwrap();
     }
+}
+
+#[test]
+fn simee_ports_defaults_only_when_unset() {
+    assert_eq!(simee_ports(None), "5618-5680");
+    assert_eq!(simee_ports(Some("5554-5590".into())), "5554-5590");
+    assert_eq!(simee_ports(Some(OsString::new())), "");
+}
+
+#[tokio::test]
+async fn boot_receives_the_simee_port_range() {
+    let f = Fixture::new("ok");
+    let app = f.boot(2000).await.unwrap();
+    app.shutdown().await.unwrap();
+    let expected = env::var_os("SIMEE_EMU_PORTS").unwrap_or_else(|| "5618-5680".into());
+    assert_eq!(
+        fs::read(f.dir.path().join("boot_ports")).unwrap(),
+        expected.as_encoded_bytes()
+    );
 }
 
 #[tokio::test]
