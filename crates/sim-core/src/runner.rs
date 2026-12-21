@@ -593,13 +593,16 @@ impl Ctx<'_> {
         if failed.is_some() && !*cancel.borrow() {
             self.device_cancel.send_replace(false);
         }
-        let reason = failed.map(|i| format!("cancelled after {} failed to boot", apps[i].0));
+        // A run cancel wins: its siblings are plain cancels, not failures.
+        let reason = failed
+            .filter(|_| !*cancel.borrow())
+            .map(|i| format!("cancelled after {} failed to boot", apps[i].0));
         let mut run = self.run.borrow_mut();
         let mut first_error = None;
         let mut leaked = false;
         // Even a journal error must not strand a later successful device.
         let mut written = Ok(());
-        for ((id, _), booted) in apps.into_iter().zip(results) {
+        for (i, ((id, _), booted)) in apps.into_iter().zip(results).enumerate() {
             let (kind, record) = match booted {
                 Ok((device, info)) => {
                     run.report.manifest["runtimes"][&id.0] = info.clone();
@@ -623,8 +626,19 @@ impl Ctx<'_> {
                             record,
                         ));
                     }
-                    first_error.get_or_insert_with(|| Error::Adapter(format!("{id}: {e}")));
-                    ("provision.failed", json!({"id":id,"error":e.to_string()}))
+                    // A sibling that leaked while being cancelled is not the cause.
+                    let error = match (&e, &reason) {
+                        (DeviceError::Leaked { boot, cleanup }, Some(reason))
+                            if failed != Some(i) && matches!(**boot, DeviceError::Cancelled) =>
+                        {
+                            format!("{reason}; cleanup failed: {cleanup}")
+                        }
+                        _ => {
+                            first_error.get_or_insert_with(|| Error::Adapter(format!("{id}: {e}")));
+                            e.to_string()
+                        }
+                    };
+                    ("provision.failed", json!({"id":id,"error":error}))
                 }
             };
             written = written.and(run.journal.append(Cause::default(), kind, "engine", record));

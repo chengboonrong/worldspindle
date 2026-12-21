@@ -1353,6 +1353,34 @@ async fn boots_journal_every_failure_and_report_the_first_actor() {
 }
 
 #[tokio::test]
+async fn a_sibling_leaking_on_cancel_does_not_replace_the_real_boot_error() {
+    let (_dir, p) = boot_world("fake-slow-leak", "fake-noboot", "fake-slow");
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(
+        rep.errors,
+        ["adapter: tablet: boot did not finish within boot_timeout_ms"]
+    );
+    assert_eq!(rep.cleanup[0]["id"], "phone");
+    assert_eq!(rep.cleanup[0]["quarantined"], true);
+    let ev = events(&rep);
+    let failed: Vec<_> = ev
+        .iter()
+        .filter(|e| e["type"] == "provision.failed")
+        .map(|e| &e["payload"])
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            &json!({"id":"phone","error":"cancelled after tablet failed to boot; cleanup failed: delete: busy"}),
+            &json!({"id":"tablet","error":"boot did not finish within boot_timeout_ms"}),
+            &json!({"id":"watch","error":"cancelled after tablet failed to boot"}),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn boots_quarantine_a_leak_and_cancel_slow_siblings() {
     let (_dir, p) = boot_world("fake-slow", "fake-leak", "fake-slow");
     let (_tmp, _tx, r) = setup(&p);

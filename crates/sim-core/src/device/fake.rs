@@ -8,8 +8,9 @@
 //! `fake-offscreen` shows it with an empty frame in those reads instead,
 //! `fake-noscreen` never reports a screen frame once launched,
 //! `fake-nolog` fails to read the action log,
-//! `fake-stuck` never finishes shutting down, and
-//! `fake-leak` is cancelled during boot and then fails to clean up.
+//! `fake-stuck` never finishes shutting down,
+//! `fake-leak` is cancelled during boot and then fails to clean up, and
+//! `fake-slow-leak` is `fake-slow` that fails to clean up once cancelled.
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
 use serde_json::{Value, json};
 use sim_spec::{Grant, Permission};
@@ -79,7 +80,10 @@ impl Fake {
         spec: &sim_spec::AndroidApp,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(super::Device, Value)> {
-        if matches!(spec.avd.as_str(), "fake-slow" | "fake-slow-noboot") {
+        if matches!(
+            spec.avd.as_str(),
+            "fake-slow" | "fake-slow-noboot" | "fake-slow-leak"
+        ) {
             let (now, peak, cancelled) = SLOW_BOOTS.get();
             SLOW_BOOTS.set((now + 1, peak.max(now + 1), cancelled));
             let waited = tokio::select! {
@@ -89,6 +93,11 @@ impl Fake {
             };
             let (now, peak, cancelled) = SLOW_BOOTS.get();
             SLOW_BOOTS.set((now - 1, peak, cancelled + usize::from(waited.is_err())));
+            if spec.avd == "fake-slow-leak" && waited.is_err() {
+                return Err(
+                    Error::Cancelled.after_cleanup(Err(Error::Tool("delete", "busy".into())))
+                );
+            }
             waited?;
         }
         if matches!(spec.avd.as_str(), "fake-noboot" | "fake-slow-noboot") {

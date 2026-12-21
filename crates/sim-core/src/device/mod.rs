@@ -33,7 +33,7 @@ pub(crate) enum DeviceError {
     Exited(Option<i32>, String),
     #[error("boot did not finish within boot_timeout_ms")]
     BootTimeout,
-    #[error("no free emulator console port between 5554 and 5680")]
+    #[error("no free emulator console port between 5554 and 5616")]
     NoPort,
     #[error("selector matches {0} elements")]
     Ambiguous(usize),
