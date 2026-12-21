@@ -59,11 +59,12 @@ case "$tool $*" in
     if [ "$state" = Shutdown ]; then exit 0; fi
     case "$mode" in
       retry) echo "emulator-5556 offline";;
-      ambiguous) echo "emulator-5556 device";;
+      ambiguous|peers) echo "emulator-5556 device";;
     esac
     echo "emulator-5554 device";;
   "adb -s emulator-5556 emu avd name")
     if [ "$mode" = retry ]; then exit 1; fi
+    if [ "$mode" = peers ]; then echo clone-two; exit 0; fi
     echo clone;;
   "adb -s emulator-5554 emu avd name")
     case "$mode" in
@@ -146,6 +147,16 @@ impl Fixture {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    fn sdk_app(&self, child: Child) -> App {
+        let port = reserve_port(&[], |_| true).unwrap();
+        App {
+            android: Android::with_adb(self.dir.path().join("adb"), self.cancel.subscribe()),
+            serial: format!("emulator-{}", port.0),
+            component: String::new(),
+            instance: RefCell::new(Some(Instance::Sdk { child, port })),
+        }
     }
 
     async fn cancelled_boot(&self) -> Error {
@@ -363,6 +374,23 @@ async fn serial_lookup_retries_no_match_and_skips_offline_emulators() {
 }
 
 #[tokio::test]
+async fn concurrent_lookups_match_each_clones_exact_name() {
+    let f = Fixture::new("peers");
+    let dir = f.dir.path();
+    fs::write(dir.join("state"), "Booted\n").unwrap();
+    let android = Android::with_adb(dir.join("adb"), f.cancel.subscribe());
+    let clone = |name: &str| Simee {
+        exe: dir.join("simee"),
+        name: name.into(),
+    };
+    let first = clone("clone");
+    let second = clone("clone-two");
+    let (a, b) = tokio::join!(first.find_serial(&android), second.find_serial(&android));
+    assert_eq!(a.unwrap().as_deref(), Some("emulator-5554"));
+    assert_eq!(b.unwrap().as_deref(), Some("emulator-5556"));
+}
+
+#[tokio::test]
 async fn ambiguous_serial_fails_without_retry() {
     let f = Fixture::new("ambiguous");
     assert!(matches!(
@@ -419,10 +447,29 @@ async fn cancellation_during_name_lookup_stops_the_clone() {
     );
 }
 
+#[tokio::test]
+/// An emulator that already exited may have lost its serial to another
+/// instance, so teardown runs no ADB command against it. Its port is freed:
+/// `free_port` still skips any serial ADB lists, offline ones included.
+async fn exited_sdk_frees_its_port_without_touching_the_serial() {
+    let _lock = port_tests::PORT_TESTS.lock().await;
+    let f = Fixture::new("ok");
+    fs::write(f.dir.path().join("state"), "Shutdown\n").unwrap();
+    let mut child = tokio::process::Command::new("true").spawn().unwrap();
+    child.wait().await.unwrap();
+    let app = f.sdk_app(child);
+    assert_eq!(reserve_port(&[], |_| true).unwrap().0, 5556);
+    let info = app.shutdown().await.unwrap();
+    assert_eq!(info["exited_early"], 0);
+    assert!(!f.dir.path().join("calls").exists(), "no adb call");
+    assert_eq!(reserve_port(&[], |_| true).unwrap().0, 5554);
+}
+
 /// Teardown is never cancelled: an SDK emulator that exits cleanly after the
 /// run was cancelled must not be reported as still listed (and quarantined).
 #[tokio::test]
 async fn cancelled_sdk_teardown_still_confirms_disconnect() {
+    let _lock = port_tests::PORT_TESTS.lock().await;
     let f = Fixture::new("ok");
     let dir = f.dir.path();
     fs::write(dir.join("state"), "Booted\n").unwrap();
@@ -437,12 +484,7 @@ async fn cancelled_sdk_teardown_still_confirms_disconnect() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let app = App {
-        android: Android::with_adb(dir.join("adb"), f.cancel.subscribe()),
-        serial: "emulator-5554".into(),
-        component: String::new(),
-        instance: RefCell::new(Some(Instance::Sdk(child))),
-    };
+    let app = f.sdk_app(child);
     f.cancel.send(true).unwrap();
     let info = tokio::time::timeout(Duration::from_secs(5), app.shutdown())
         .await
@@ -450,6 +492,10 @@ async fn cancelled_sdk_teardown_still_confirms_disconnect() {
         .unwrap();
     assert_eq!(info["graceful"], true);
     assert_eq!(f.calls(), ["adb -s emulator-5554 emu kill", DEVICES]);
+    let next = reserve_port(&[], |_| true).unwrap();
+    assert_eq!(next.0, 5554);
+    drop(app);
+    assert_eq!(reserve_port(&[], |_| true).unwrap().0, 5556);
 }
 
 #[tokio::test]

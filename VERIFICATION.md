@@ -306,3 +306,22 @@ Found outside Worldspindle:
 Not verified: iOS native multi-line fields (idb may call them `TextArea`, which is not treated as a text field), the keyboard covering a field (scenarios close it first), and the Android dump retry against a dump that stays empty.
 
 After rebasing onto `main` with #10 (permissions), 21 December 2026: `cargo fmt`, `clippy -D warnings` passed; `cargo test --workspace --locked` gave 136 passed, 0 failed, 4 ignored. Android through Simee (`ws_simee_golden`): `permission_preset` and `permission_dialog_android` PASS, so settled taps work on the permission dialog; `greet`, `scroll`, `clear` and `back` PASS in one run, whose log check then failed on missing Greeter lines (the logcat limit noted under #10). Earlier runs on the same host failed in UIAutomator timeouts at different steps, while one `main` run passed. `clear_name` took 19.1 s against its 20 s limit (17.0 s on `main`). iOS was not run: `simctl` hung on this host, which needs `xcodebuild -runFirstLaunch`.
+
+# MVP · Parallel boots · 21 December 2026
+
+A run now boots all its app actors at the same time and records them in actor order. SDK emulator ports are reserved process-wide, so two concurrent SDK boots cannot pick the same port.
+
+`cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed. `cargo test --workspace --locked` gave 150 passed, 0 failed, 4 ignored. `boots_overlap` counts how many of three 300 ms fake boots are in flight at once and expects 3; when `join_boots` was changed to await the boots one by one, the peak was 1 and the test failed. An earlier wall-clock version of the test failed on the hosted runner, so the test no longer measures time.
+
+Live, macOS with Simee (`ws_simee_golden`) and an iOS simulator, alternating `main` and this branch on `both_platforms_in_one_world`, each run started at load under 15:
+
+| Run | Status | Run time | Steps | Boot and teardown |
+| --- | --- | --- | --- | --- |
+| main | TIMEOUT at `i_greet` | 130.4 s | 90.9 s | 39.5 s |
+| branch | PASS | 142.4 s | 89.7 s | 52.7 s |
+| main | PASS | 146.2 s | 99.8 s | 46.5 s |
+| branch | PASS | 116.2 s | 82.4 s | 33.8 s |
+
+`android_greeter_end_to_end` on the branch passed. The live runs were measured before the rebase onto `main` with #13 and #14; the boot code did not change in the rebase. Load rose to between 300 and 530 during every run, so the timings are noisy and show no reliable boot speedup on this host. Earlier runs, while other sessions' simulators and builds kept the load above 300, failed on both `main` and this branch.
+
+Limits: a failed boot does not cancel the other boots of the run. An SDK emulator and a Simee clone booting together can still race for a port, because Simee picks its own.
