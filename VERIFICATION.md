@@ -304,3 +304,5 @@ Found outside Worldspindle:
 - On iOS, typed text was not autocorrected in the cases tried, so the simulator's autocorrect setting is left alone.
 
 Not verified: iOS native multi-line fields (idb may call them `TextArea`, which is not treated as a text field), the keyboard covering a field (scenarios close it first), and the Android dump retry against a dump that stays empty.
+
+After rebasing onto `main` with #10 (permissions), 21 December 2026: `cargo fmt`, `clippy -D warnings` passed; `cargo test --workspace --locked` gave 136 passed, 0 failed, 4 ignored. Android through Simee (`ws_simee_golden`): `permission_preset` and `permission_dialog_android` PASS, so settled taps work on the permission dialog; `greet`, `scroll`, `clear` and `back` PASS in one run, whose log check then failed on missing Greeter lines (the logcat limit noted under #10). Earlier runs on the same host failed in UIAutomator timeouts at different steps, while one `main` run passed. `clear_name` took 19.1 s against its 20 s limit (17.0 s on `main`). iOS was not run: `simctl` hung on this host, which needs `xcodebuild -runFirstLaunch`.
