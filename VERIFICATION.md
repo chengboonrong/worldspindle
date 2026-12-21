@@ -387,3 +387,13 @@ Three slices, implemented in parallel by Codex (`gpt-6.3-astra`) at the owner's 
 - Tests cover all three body framings, split replies, truncated, oversized, malformed and non-JSON replies, redirects, a wrong value (`FAIL`), a duplicate (`FAIL`), a missing row (`INCONCLUSIVE`), a server that never answers (`TIMEOUT`), and the loader's refusal of hosts, URLs, other methods, header injection and client-set headers.
 - An independent review reproduced six defects, now fixed. Five have a test: a secret returned as a JSON number was stored unmasked, a filter on `status` matched `payload.status`, the last read came up to 250 ms early, a corrupt chunk line and conflicting `Content-Length` values were accepted, and `2450.00` did not equal `2450`. The sixth, an error that quoted a reply header, was a one-line change.
 - Not covered: a device run whose app writes to the backend being read. The Greeter fixture has no backend.
+
+# MVP · Greeter orders reach a backend on real devices · 22 December 2026
+
+This closes the gap left by the backend outcome checks entry: the app now writes to the backend that the scenario reads.
+
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed. `cargo test --workspace --locked`: 201 passed, 0 failed, 6 ignored (the live device tests, two of them new).
+- `ios_orders_reach_the_backend`: PASS (172 s, iOS 27.0, load 217, timeout factor 4). `android_orders_reach_the_backend`: PASS (93 s, Simee, load 498, timeout factor 4). In `order`, the app posted the order and the backend held exactly `{"customer":"Ada","total_minor":2450}`. No file of that run holds the backend's token. In `order_lost_negative`, the screen check passed on `Order received` and the backend check failed with 0 orders, exit 1.
+- The Send button changed the fixture's layout, so the existing live tests ran again: `ios_greeter_end_to_end` PASS (1164 s), `android_greeter_end_to_end` PASS (339 s), `both_platforms_in_one_world` PASS (135 s). The changes after those runs were a stricter negative check, timeout scaling for assertions and `mkdir -p` in the build scripts. Only the two orders tests ran again after them.
+- An independent review found that a mistyped name could have passed as a lost order. The live test now also checks that only Ada's order is stored.
+- Not covered: the orders tests on the SDK emulator (Simee only) and in hosted CI.

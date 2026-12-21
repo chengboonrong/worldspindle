@@ -93,8 +93,11 @@ fn timeout_digits(line: &str) -> Option<&str> {
     if let Some(value) = body.strip_prefix("timeout_ms: ") {
         return Some(value);
     }
-    // Greeter writes actions and parallel branch steps as inline maps.
-    if !body.starts_with("action: {") && !body.starts_with("- {id: ") {
+    // Greeter writes actions, assertions and parallel branch steps as inline maps.
+    if !["action: {", "assert: {", "- {id: "]
+        .iter()
+        .any(|start| body.starts_with(start))
+    {
         return None;
     }
     let (_, tail) = body.rsplit_once(", timeout_ms: ")?;
@@ -181,6 +184,7 @@ fn scales_greeter_inline_steps_within_loader_limits() {
         ),
         ("scroll", "timeout_ms: 45000, expect_outcome: error}"),
         ("greet_both", "text: Grace, timeout_ms: 30000}}"),
+        ("order", "expected: 1, timeout_ms: 15000}"),
     ];
     for (scenario, expected) in cases {
         let text =
@@ -466,6 +470,8 @@ fn orders(pkg: &Path, world: &str, no_device_left: fn(&Value)) {
     assert_eq!(report["assertions"][0]["status"], "PASS", "the screen");
     assert_eq!(report["assertions"][1]["status"], "FAIL", "the backend");
     assert_eq!(report["assertions"][1]["actual"], 0);
+    // A mistyped name would be stored as someone else's order, not lost.
+    assert_eq!(report["assertions"][1]["read"], 1, "only Ada's order");
     check_released(&report);
     no_device_left(&report);
 }

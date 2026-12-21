@@ -2,6 +2,7 @@
 # Builds the Greeter test APK with SDK command-line tools only (no Gradle).
 # Usage: build.sh OUTPUT.apk. Needs ANDROID_HOME (or the default macOS SDK path) and JDK 17+.
 set -euo pipefail
+mkdir -p "$(dirname "$1")"
 out=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 src=$(cd "$(dirname "$0")" && pwd)
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}
