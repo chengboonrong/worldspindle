@@ -160,13 +160,34 @@ impl Runner {
         })
     }
 
-    async fn drive(mut self, scenario: &Scenario) -> Result<Report> {
+    async fn drive(self, scenario: &Scenario) -> Result<Report> {
+        // Devices retain their boot receiver for actions and final evidence.
+        let (device_cancel, _) = watch::channel(false);
+        let mut cancel = self.cancel.clone();
+        let run = self.run_and_cleanup(scenario, &device_cancel);
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            Ok(()) = cancelled(&mut cancel) => {
+                device_cancel.send_replace(true);
+                run.await
+            }
+            result = &mut run => result,
+        }
+    }
+
+    async fn run_and_cleanup(
+        mut self,
+        scenario: &Scenario,
+        device_cancel: &watch::Sender<bool>,
+    ) -> Result<Report> {
         let queues = std::mem::take(&mut self.queues);
         let run = RefCell::new(self);
         let (result, devices) = {
             let news = run.borrow().journal.news.clone();
             let ctx = Ctx {
                 run: &run,
+                device_cancel,
                 news,
                 queues,
                 devices: RefCell::default(),
@@ -445,6 +466,7 @@ impl Runner {
 /// What concurrent branches share. No borrow of `run` lives across an await.
 struct Ctx<'a> {
     run: &'a RefCell<Runner>,
+    device_cancel: &'a watch::Sender<bool>,
     /// Notified on every journal append.
     news: Arc<Notify>,
     /// One action at a time per actor, in arrival order.
@@ -473,25 +495,40 @@ type BootResult = crate::device::Result<(Device, Value)>;
 type Boot<'f> = Pin<Box<dyn Future<Output = BootResult> + 'f>>;
 
 /// Poll all unfinished boots on each wakeup (at most eight), keeping actor order.
-async fn join_boots(mut boots: Vec<Boot<'_>>) -> Vec<BootResult> {
+/// Return the index of the boot that triggered cancellation, if any.
+async fn join_boots(
+    mut boots: Vec<Boot<'_>>,
+    device_cancel: &watch::Sender<bool>,
+) -> (Vec<BootResult>, Option<usize>) {
     let mut results: Vec<_> = boots.iter().map(|_| None).collect();
+    let mut failed = None;
     poll_fn(|cx| {
         let mut status = Poll::Ready(());
-        for (boot, result) in boots.iter_mut().zip(&mut results) {
-            if result.is_none() {
-                match boot.as_mut().poll(cx) {
-                    Poll::Ready(value) => *result = Some(value),
-                    Poll::Pending => status = Poll::Pending,
-                }
+        for (i, (boot, result)) in boots.iter_mut().zip(&mut results).enumerate() {
+            if result.is_some() {
+                continue;
             }
+            let Poll::Ready(value) = boot.as_mut().poll(cx) else {
+                status = Poll::Pending;
+                continue;
+            };
+            if let Err(e) = &value
+                && !matches!(e, DeviceError::Cancelled)
+                && !*device_cancel.borrow()
+            {
+                failed = Some(i);
+                device_cancel.send_replace(true);
+            }
+            *result = Some(value);
         }
         status
     })
     .await;
-    results
+    let results = results
         .into_iter()
         .map(|r| r.expect("all boots finished"))
-        .collect()
+        .collect();
+    (results, failed)
 }
 
 impl Ctx<'_> {
@@ -540,17 +577,26 @@ impl Ctx<'_> {
         let boots = apps
             .iter()
             .map(|(id, actor)| {
-                let boot = Device::boot(id, actor, &root, &run_id, &dir, cancel.clone());
+                let boot = Device::boot(
+                    id,
+                    actor,
+                    &root,
+                    &run_id,
+                    &dir,
+                    self.device_cancel.subscribe(),
+                );
                 Box::pin(boot) as Boot<'_>
             })
             .collect();
-        // ponytail: a failed boot leaves siblings running up to their own
-        // boot_timeout_ms. Add a boot-scoped cancel if that wait is too long.
-        let results = join_boots(boots).await;
+        let (results, failed) = join_boots(boots, self.device_cancel).await;
+        // Clear only a sibling failure so successful devices can supply evidence.
+        if failed.is_some() && !*cancel.borrow() {
+            self.device_cancel.send_replace(false);
+        }
+        let reason = failed.map(|i| format!("cancelled after {} failed to boot", apps[i].0));
         let mut run = self.run.borrow_mut();
         let mut first_error = None;
         let mut leaked = false;
-        let mut cancelled = false;
         // Even a journal error must not strand a later successful device.
         let mut written = Ok(());
         for ((id, _), booted) in apps.into_iter().zip(results) {
@@ -562,8 +608,8 @@ impl Ctx<'_> {
                     ("provision.completed", record)
                 }
                 Err(DeviceError::Cancelled) => {
-                    cancelled = true;
-                    continue;
+                    let Some(error) = &reason else { continue };
+                    ("provision.failed", json!({"id":id,"error":error}))
                 }
                 Err(e) => {
                     if let DeviceError::Leaked { cleanup, .. } = &e {
@@ -584,7 +630,7 @@ impl Ctx<'_> {
             written = written.and(run.journal.append(Cause::default(), kind, "engine", record));
         }
         written?;
-        if !leaked && (cancelled || *cancel.borrow()) {
+        if !leaked && *cancel.borrow() {
             return Ok(Status::Cancelled);
         }
         first_error.map_or(Ok(Status::Pass), Err)
