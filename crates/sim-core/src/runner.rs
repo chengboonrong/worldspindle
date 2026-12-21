@@ -1226,8 +1226,10 @@ async fn find_still(
 }
 
 /// Swipes the content up while the on-screen keyboard covers the target, and
-/// back down if a swipe carried it off the top. The swipes stay in the app,
-/// and the target is located again after each one.
+/// back down if a swipe carried it off the top. iOS drops elements the
+/// keyboard hides from the tree, so a target that stays missing while the
+/// keyboard is up is scrolled for too. The swipes stay in the app, and the
+/// target is located again after each one.
 async fn uncover(
     device: &Device,
     selector: &Selector,
@@ -1235,6 +1237,31 @@ async fn uncover(
 ) -> crate::device::Result<(Element, crate::device::Snapshot)> {
     let mut swiped = false;
     for attempt in 0..=3 {
+        // Give a target that is still appearing about a second first.
+        let mut hidden = None;
+        for _ in 0..4 {
+            let snapshot = device.snapshot().await?;
+            if unique(&snapshot.elements, selector, fields)?.is_some() {
+                hidden = None;
+                break;
+            }
+            hidden = snapshot.keyboard.zip(snapshot.screen);
+            if hidden.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if let Some((keyboard, screen)) = hidden {
+            let start = keyboard.y.floor() - 12.0;
+            let end = (start - keyboard.height.ceil()).max(screen.y.floor() + 1.0);
+            if attempt == 3 || end >= start {
+                break;
+            }
+            let x = screen.center().0.round() as i64;
+            device.swipe((x, start as i64), (x, end as i64)).await?;
+            swiped = true;
+            continue;
+        }
         let (element, snapshot) = find_still(device, selector, fields).await?;
         let keyboard = snapshot.covering_keyboard(&element);
         // Scrolling keeps going after the finger lifts, so only a swipe can

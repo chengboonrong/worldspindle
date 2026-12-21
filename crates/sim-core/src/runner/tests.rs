@@ -1108,15 +1108,16 @@ async fn typing_scrolls_a_covered_field_above_the_keyboard() {
     let (_tmp, _tx, r) = setup(&p);
     let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
     assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
-    // The centre starts 45 points below the keyboard top. Add two field heights.
+    // The keyboard hides the field from the tree, so the swipe is the
+    // keyboard's height, which brings the centre to 85.
     assert_eq!(
         rep.cleanup[0]["device"]["log"],
         json!([
             "launch",
             "tap 50 5",
             "type Ada",
-            "swipe 50 108 50 43",
-            "tap 50 100",
+            "swipe 50 108 50 28",
+            "tap 50 85",
             "type Paris"
         ])
     );
@@ -1136,12 +1137,12 @@ async fn an_overshot_field_is_brought_back_on_screen_before_the_tap() {
     let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
     assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
     let log = rep.cleanup[0]["device"]["log"].as_array().unwrap();
-    // Up past the top, back down under the keyboard, then up into view.
+    // Up past the top, then back down into view.
     let swipes: Vec<_> = log
         .iter()
         .filter(|l| l.as_str().unwrap().starts_with("swipe"))
         .collect();
-    assert_eq!(swipes.len(), 3, "{log:?}");
+    assert_eq!(swipes.len(), 2, "{log:?}");
     let tap = log
         .iter()
         .rev()
@@ -1176,11 +1177,12 @@ async fn a_pinned_field_errors_after_three_swipes_without_tapping() {
         assert!(
             rep.errors
                 .iter()
-                .any(|e| e == "phone: the element is under the on-screen keyboard"),
+                .any(|e| e == "phone: the element is under the on-screen keyboard, or not above it"),
             "{:?}",
             rep.errors
         );
-        let up = "swipe 50 108 50 43";
+        // The keyboard hides the field, so each swipe is the keyboard's height.
+        let up = "swipe 50 108 50 28";
         assert_eq!(
             rep.cleanup[0]["device"]["log"],
             json!(["launch", "tap 50 5", up, up, up])

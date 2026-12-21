@@ -39,7 +39,7 @@ pub(crate) enum DeviceError {
     Ambiguous(usize),
     #[error("reached the end of the content without a visible match")]
     NotFound,
-    #[error("the element is under the on-screen keyboard")]
+    #[error("the element is under the on-screen keyboard, or not above it")]
     Covered,
     #[error("the tap changed nothing on screen")]
     Unchanged,

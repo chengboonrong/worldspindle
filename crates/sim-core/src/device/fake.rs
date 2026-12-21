@@ -227,8 +227,10 @@ impl Fake {
                 out.push(row);
             }
         }
-        if self.has_city() {
-            out.push(element("city", &s.city, (CITY_Y - s.offset) as f64));
+        // As on iOS, the tree drops what the keyboard hides.
+        let city_y = CITY_Y - s.offset;
+        if self.has_city() && (s.focused.is_none() || city_y + 5 < KEYBOARD_Y) {
+            out.push(element("city", &s.city, city_y as f64));
         }
         Snapshot {
             screen: (self.kind != "fake-noscreen").then_some(screen),
