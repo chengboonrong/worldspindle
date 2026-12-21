@@ -1,0 +1,15 @@
+sws_version: "0.1.0"
+id: keyboard_ios
+steps:
+  - id: launch
+    action: {actor: phone, operation: launch_app, timeout_ms: 60000}
+  - id: type_name
+    action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada, timeout_ms: 20000}
+  - id: type_city
+    action: {actor: phone, operation: type_text, selector: {id: city}, text: Paris, timeout_ms: 30000}
+  - id: city_shown
+    assert: {source: "ui:phone", query: elements, filter: {id: city}, field: text, operator: equals, expected: Paris}
+  - id: from_shown
+    assert: {source: "ui:phone", query: elements, filter: {id: from}, field: text, operator: equals, expected: "From Paris"}
+  - id: name_preserved
+    assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: Ada}

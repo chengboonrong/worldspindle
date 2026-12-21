@@ -1,0 +1,9 @@
+sws_version: "0.1.0"
+id: multiline_ios
+steps:
+  - id: launch
+    action: {actor: phone, operation: launch_app, timeout_ms: 60000}
+  - id: type_notes
+    action: {actor: phone, operation: type_text, selector: {id: notes}, text: "first line\nsecond line", timeout_ms: 20000}
+  - id: notes_shown
+    assert: {source: "ui:phone", query: elements, filter: {id: notes}, field: text, operator: equals, expected: "first line\nsecond line"}

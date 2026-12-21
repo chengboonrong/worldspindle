@@ -1096,6 +1096,81 @@ async fn scroll_deadline_includes_settling() {
 }
 
 #[tokio::test]
+async fn typing_scrolls_a_covered_field_above_the_keyboard() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: name, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada}}
+  - {id: city, action: {actor: phone, operation: type_text, selector: {id: city}, text: Paris}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: city}, field: text, operator: equals, expected: Paris}}
+  - {id: kept, assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: Ada}}
+"#;
+    let (_dir, p) = app_world("fake-keyboard", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    // The centre starts 45 points below the keyboard top. Add two field heights.
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!([
+            "launch",
+            "tap 50 5",
+            "type Ada",
+            "swipe 50 108 50 43",
+            "tap 50 100",
+            "type Paris"
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_pinned_field_errors_after_three_swipes_without_tapping() {
+    for action in ["tap", "clear_text", "type_text, text: Paris"] {
+        let steps = format!(
+            r#"
+  - {{id: launch, action: {{actor: phone, operation: launch_app}}}}
+  - {{id: focus, action: {{actor: phone, operation: tap, selector: {{id: name}}}}}}
+  - {{id: city, action: {{actor: phone, operation: {action}, selector: {{id: city}}, timeout_ms: 10000}}}}
+"#
+        );
+        let (_dir, p) = app_world("fake-pinned", &steps);
+        let (_tmp, _tx, r) = setup(&p);
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.status, Status::Error);
+        assert_eq!(step(&rep, "city")["outcome"], "error");
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e == "phone: the element is under the on-screen keyboard"),
+            "{:?}",
+            rep.errors
+        );
+        let up = "swipe 50 108 50 43";
+        assert_eq!(
+            rep.cleanup[0]["device"]["log"],
+            json!(["launch", "tap 50 5", up, up, up])
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_field_above_the_open_keyboard_needs_no_swipe() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: focus, action: {actor: phone, operation: tap, selector: {id: name}}}
+  - {id: type, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: Ada}}
+"#;
+    let (_dir, p) = app_world("fake-keyboard", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 5", "tap 50 5", "type Ada"])
+    );
+}
+
+#[tokio::test]
 async fn clear_text_empties_the_field_wherever_the_cursor_is() {
     // The fake puts the cursor at the start on every tap, so backspaces alone
     // would leave "Ada" in place.

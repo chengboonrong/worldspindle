@@ -58,7 +58,9 @@ fn visibility_depends_on_the_unrounded_center() {
 
 #[test]
 fn android_screen_uses_the_first_node() {
-    let screen = android::parse(UI.as_bytes()).unwrap().screen.unwrap();
+    let snapshot = android::parse(UI.as_bytes()).unwrap();
+    assert_eq!(snapshot.keyboard, None);
+    let screen = snapshot.screen.unwrap();
     assert_eq!(
         screen,
         Frame {
@@ -126,6 +128,7 @@ fn ios_screen_comes_from_the_application_frame() {
     let json = br#"[{"type":"Other"},{"type":"Application","frame":{"x":0,"y":0,"width":402,"height":874}}]"#;
     let snapshot = ios::parse(json).unwrap();
     assert!(snapshot.elements.is_empty());
+    assert_eq!(snapshot.keyboard, None);
     assert_eq!(
         snapshot.screen.unwrap(),
         Frame {
@@ -144,6 +147,64 @@ fn ios_screen_comes_from_the_application_frame() {
         let snapshot = ios::parse(bad.as_bytes()).unwrap();
         assert_eq!(snapshot.screen, None);
     }
+}
+
+#[test]
+fn ios_keyboard_includes_suggestions_and_keeps_keys_tappable() {
+    let json = br#"[
+      {"type":"Application","frame":{"x":0,"y":0,"width":402,"height":874}},
+      {"type":"Button","AXLabel":"Greet","traits":["PlaysSound","Scrollable"],"frame":{"x":32,"y":140,"width":45,"height":20}},
+      {"type":"Button","AXLabel":"q","traits":["PlaysSound","KeyboardKey","Scrollable"],"frame":{"x":4.67,"y":597,"width":39.33,"height":54}},
+      {"type":"Button","AXLabel":"Ada","traits":["AutoCorrectCandidate"],"frame":{"x":0,"y":546,"width":134,"height":44}},
+      {"type":"Button","AXLabel":"Return","traits":["KeyboardKey"],"frame":{"x":310,"y":760,"width":90,"height":54}}
+    ]"#;
+    let snapshot = ios::parse(json).unwrap();
+    assert_eq!(
+        snapshot.keyboard,
+        Some(Frame {
+            x: 0.0,
+            y: 546.0,
+            width: 402.0,
+            height: 328.0
+        })
+    );
+    let key = snapshot
+        .elements
+        .iter()
+        .find(|e| e.matches(&by_text("Return")))
+        .unwrap();
+    assert_eq!(snapshot.covering_keyboard(key), None);
+    let behind = Element {
+        frame: key.frame,
+        ..snapshot.elements[0].clone()
+    };
+    assert_eq!(snapshot.covering_keyboard(&behind), snapshot.keyboard);
+}
+
+#[test]
+fn ios_only_keyboard_traits_mark_the_keyboard() {
+    let json = r#"[
+      {"type":"Application","frame":{"x":0,"y":0,"width":402,"height":874}},
+      {"type":"Button","AXLabel":"Return","traits":["PlaysSound","Scrollable"],"frame":{"x":4,"y":597,"width":39,"height":54}}
+    ]"#;
+    assert_eq!(ios::parse(json.as_bytes()).unwrap().keyboard, None);
+    let keys = json.replace("Scrollable", "KeyboardKey");
+    assert_eq!(
+        ios::parse(keys.as_bytes()).unwrap().keyboard.unwrap().y,
+        597.0
+    );
+}
+
+#[test]
+fn ios_multiline_text_is_one_idb_argument() {
+    let value = "first line\nsecond line";
+    assert_eq!(ios::text_args(value), ["text", "first line\nsecond line"]);
+    let json = br#"[
+      {"type":"TextArea","AXUniqueId":"notes","AXValue":"first line\nsecond line","frame":{"x":32,"y":240,"width":338,"height":88}}
+    ]"#;
+    let editor = &ios::parse(json).unwrap().elements[0];
+    assert!(editor.editable);
+    assert_eq!(editor.text.as_deref(), Some(value));
 }
 
 #[test]

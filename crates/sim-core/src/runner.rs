@@ -1095,7 +1095,7 @@ impl Ctx<'_> {
                 (Operation::Tap | Operation::TypeText, Some(s), _) => {
                     let field = a.operation == Operation::TypeText;
                     device
-                        .tap(find_still(&device, s, field).await?.center())
+                        .tap(uncover(&device, s, field).await?.center())
                         .await?;
                     if let Some(text) = &a.text {
                         device.type_text(text).await?;
@@ -1104,7 +1104,7 @@ impl Ctx<'_> {
                 }
                 (Operation::ClearText, Some(s), _) => {
                     device
-                        .tap(find_still(&device, s, true).await?.center())
+                        .tap(uncover(&device, s, true).await?.center())
                         .await?;
                     clear(&device, s).await
                 }
@@ -1117,7 +1117,9 @@ impl Ctx<'_> {
             Err(DeviceError::Cancelled) => Outcome::Cancelled,
             Err(e) => {
                 let out = match e {
-                    DeviceError::Ambiguous(_) | DeviceError::NotFound => Outcome::Error,
+                    DeviceError::Ambiguous(_) | DeviceError::NotFound | DeviceError::Covered => {
+                        Outcome::Error
+                    }
                     _ => Outcome::RuntimeUnavailable,
                 };
                 if !a.expect_outcome.allows(out) {
@@ -1190,6 +1192,32 @@ async fn find_still(
         }
         last = now;
     }
+}
+
+/// Keep the swipe in the app and re-locate the target after each scroll.
+async fn uncover(
+    device: &Device,
+    selector: &Selector,
+    fields: bool,
+) -> crate::device::Result<Element> {
+    for attempt in 0..=3 {
+        let element = find_still(device, selector, fields).await?;
+        let snapshot = device.snapshot().await?;
+        let Some(keyboard) = snapshot.covering_keyboard(&element) else {
+            return Ok(element);
+        };
+        let screen = snapshot.screen.ok_or(DeviceError::Covered)?;
+        let x = screen.center().0.round() as i64;
+        // The first key can start a few points below the keyboard's edge.
+        let start = keyboard.y.floor() - 12.0;
+        let travel = element.frame.center().1 - keyboard.y + 2.0 * element.frame.height;
+        let end = (start - travel.ceil()).max(screen.y.floor() + 1.0);
+        if attempt == 3 || end >= start {
+            break;
+        }
+        device.swipe((x, start as i64), (x, end as i64)).await?;
+    }
+    Err(DeviceError::Covered)
 }
 
 /// Polls until a dump has the screen frame, which it can lack mid-transition,

@@ -94,6 +94,8 @@ case "$tool $*" in
   "adb -s emulator-5554 shell cmd package resolve-activity "*) echo test.app/.Main;;
   "adb -s emulator-5554 shell getprop ro.build.version.sdk") echo 36;;
   "adb -s emulator-5554 shell input keyevent "*) ;;
+  "adb -s emulator-5554 shell input text "*) ;;
+  "adb -s emulator-5554 shell dumpsys input_method "*) echo "mInputShown=true";;
   *) fail "unexpected command";;
 esac
 "#;
@@ -227,6 +229,29 @@ async fn failed_or_cancelled_log_clear_stops_and_deletes_the_clone() {
             ]
         );
     }
+}
+
+#[tokio::test]
+async fn type_text_sends_newlines_as_enter_and_never_to_the_shell() {
+    let f = Fixture::new("ok");
+    let app = f.boot(2000).await.unwrap();
+    let before = f.calls().len();
+    app.type_text("first line\n\nsecond").await.unwrap();
+    let typed: Vec<_> = f.calls()[before..]
+        .iter()
+        .filter(|c| c.contains(" input "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        typed,
+        [
+            "adb -s emulator-5554 shell input text first%sline",
+            "adb -s emulator-5554 shell input keyevent 66",
+            "adb -s emulator-5554 shell input keyevent 66",
+            "adb -s emulator-5554 shell input text second",
+        ]
+    );
+    app.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -239,7 +239,7 @@ impl App {
     }
 
     pub async fn type_text(&self, text: &str) -> Result<()> {
-        self.idb(&["text", text], SMALL).await.map(drop)
+        self.idb(&text_args(text), SMALL).await.map(drop)
     }
 
     pub async fn screenshot(&self, scratch: &Path) -> Result<Vec<u8>> {
@@ -385,6 +385,11 @@ pub(super) fn runtime_of(list: &[u8], udid: &str) -> Option<String> {
         })
 }
 
+/// idb's text_to_events maps a literal newline to HID Return (40).
+pub(super) fn text_args(text: &str) -> [&str; 2] {
+    ["text", text]
+}
+
 /// idb's `describe-all --json`: elements with an accessibility identifier or
 /// visible text. Frames are in points, as `idb ui tap` expects.
 pub(super) fn parse(json: &[u8]) -> Result<Snapshot> {
@@ -396,12 +401,26 @@ pub(super) fn parse(json: &[u8]) -> Result<Snapshot> {
         .filter(|f| f.width > 0.0 && f.height > 0.0);
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let mut out = Vec::new();
+    let mut keyboard_top: Option<f64> = None;
+    let mut keyboard_keys = Vec::new();
     for row in &rows {
+        let bounds = frame(row);
+        let key = row["traits"].as_array().is_some_and(|traits| {
+            traits
+                .iter()
+                .any(|t| t == "KeyboardKey" || t == "AutoCorrectCandidate")
+        });
+        if key && let Some(f) = bounds {
+            keyboard_top = Some(keyboard_top.map_or(f.y, |top| top.min(f.y)));
+        }
         let id = text(&row["AXUniqueId"]);
         let label = text(&row["AXLabel"]);
         let shown = text(&row["AXValue"]).or_else(|| label.clone());
         if id.is_none() && shown.is_none() {
             continue;
+        }
+        if key {
+            keyboard_keys.push(out.len());
         }
         out.push(Element {
             id,
@@ -409,14 +428,22 @@ pub(super) fn parse(json: &[u8]) -> Result<Snapshot> {
             text: shown,
             editable: matches!(
                 row["type"].as_str(),
-                Some("TextField" | "SecureTextField" | "SearchField" | "TextView")
+                Some("TextField" | "SecureTextField" | "SearchField" | "TextView" | "TextArea")
             ),
             enabled: row["enabled"].as_bool().unwrap_or(false),
-            frame: frame(row).ok_or(Error::Invalid("idb frame"))?,
+            frame: bounds.ok_or(Error::Invalid("idb frame"))?,
         });
     }
+    let keyboard = screen.zip(keyboard_top).map(|(screen, y)| Frame {
+        x: 0.0,
+        y,
+        width: screen.width,
+        height: screen.y + screen.height - y,
+    });
     Ok(Snapshot {
         screen,
+        keyboard,
+        keyboard_keys,
         elements: out,
     })
 }

@@ -181,6 +181,8 @@ fn ios_greeter_end_to_end() {
         "clear",
         "permission_preset",
         "permission_dialog_ios",
+        "multiline_ios",
+        "keyboard_ios",
     ] {
         let (code, report) = run(pkg.path(), "world-ios.yaml", scenario);
         assert_eq!(code, 0, "{}", summary(&report));

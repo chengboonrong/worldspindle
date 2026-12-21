@@ -378,10 +378,18 @@ impl App {
             }
             sleep(Duration::from_millis(100)).await;
         }
-        // `input text` reads %s as a space.
-        self.shell(&["input", "text", &text.replace(' ', "%s")])
-            .await
-            .map(drop)
+        // `input text` reads %s as a space. A newline never reaches the
+        // shell: it is sent as KEYCODE_ENTER (66) between lines.
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                self.shell(&["input", "keyevent", "66"]).await?;
+            }
+            if !line.is_empty() {
+                self.shell(&["input", "text", &line.replace(' ', "%s")])
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn screenshot(&self) -> Result<Vec<u8>> {
@@ -847,6 +855,7 @@ pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
     Ok(Snapshot {
         screen,
         elements: out,
+        ..Snapshot::default()
     })
 }
 
