@@ -46,6 +46,26 @@ impl Secrets {
         }
     }
 
+    /// `value`, and numbers that show a secret, such as a PIN a backend
+    /// returns as one. Not for journal events, whose sequence is a number.
+    pub fn data(&self, v: &mut Value) {
+        match v {
+            Value::Number(n) => {
+                let shown = n.to_string();
+                let masked = self.text(&shown);
+                if masked != shown {
+                    *v = Value::String(masked);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|i| self.data(i)),
+            Value::Object(map) => {
+                map.values_mut().for_each(|i| self.data(i));
+                self.value(v);
+            }
+            _ => self.value(v),
+        }
+    }
+
     /// A filter's keys and values, to match events stored masked.
     pub fn filter(&self, f: &sim_spec::Filter) -> sim_spec::Filter {
         (f.iter())

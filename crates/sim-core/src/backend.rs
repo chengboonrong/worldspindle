@@ -77,9 +77,31 @@ impl Backend {
                 .take();
         }
         match body {
-            Value::Array(rows) => Ok(rows),
+            Value::Array(mut rows) => {
+                rows.iter_mut().for_each(whole);
+                Ok(rows)
+            }
             _ => Err("the rows are not an array".into()),
         }
+    }
+}
+
+/// Turns `2450.00`, as a decimal database column is sent, into the integer it
+/// equals, since scenarios compare integers only.
+fn whole(v: &mut Value) {
+    match v {
+        Value::Number(n) => {
+            // Integers up to 2^53 are exact in a float.
+            if let Some(f) = n.as_f64().filter(|_| n.is_f64())
+                && f.fract() == 0.0
+                && f.abs() <= 9_007_199_254_740_992.0
+            {
+                *v = Value::from(f as i64);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(whole),
+        Value::Object(map) => map.values_mut().for_each(whole),
+        _ => {}
     }
 }
 
@@ -107,10 +129,14 @@ fn parse(reply: &[u8], ended: bool) -> Result<Option<(u16, Vec<u8>)>> {
     let mut rest = &reply[start..];
     if let Some(coding) = header("transfer-encoding") {
         if !coding.eq_ignore_ascii_case("chunked") {
-            return Err(format!("unsupported transfer encoding {coding}"));
+            return Err("unsupported transfer encoding".into());
         }
         let mut body = Vec::new();
         loop {
+            // httparse reads a line without digits as size 0, the end.
+            if rest.first().is_some_and(|c| !c.is_ascii_hexdigit()) {
+                return Err(bad());
+            }
             let (skip, size) = match httparse::parse_chunk_size(rest).map_err(|_| bad())? {
                 httparse::Status::Complete(chunk) => chunk,
                 httparse::Status::Partial => return more(ended),
@@ -129,6 +155,11 @@ fn parse(reply: &[u8], ended: bool) -> Result<Option<(u16, Vec<u8>)>> {
         }
     }
     if let Some(length) = header("content-length") {
+        let mut lengths =
+            (head.headers.iter()).filter(|h| h.name.eq_ignore_ascii_case("content-length"));
+        if lengths.any(|h| h.value.trim_ascii() != length.as_bytes()) {
+            return Err(bad());
+        }
         let length: usize = length.parse().map_err(|_| bad())?;
         return match rest.get(..length) {
             Some(body) => Ok(Some((status, body.to_vec()))),
@@ -194,6 +225,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn whole_decimals_are_integers() {
+        let reply = "HTTP/1.1 200 OK\r\n\r\n[{\"a\":2450.00,\"b\":[24.5,1e300]}]";
+        let (got, _) = ask(None, reply).await;
+        assert_eq!(got.unwrap(), [json!({"a": 2450, "b": [24.5, 1e300]})]);
+    }
+
+    #[tokio::test]
     async fn anything_but_complete_json_rows_is_an_error_without_the_body() {
         for (rows, reply, why) in [
             (
@@ -236,6 +274,16 @@ mod tests {
                 None,
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n[]",
                 "transfer encoding",
+            ),
+            (
+                None,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n\r\nAda",
+                "malformed",
+            ),
+            (
+                None,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n[]",
+                "malformed",
             ),
             (None, "SMTP ready\r\n\r\n", "malformed"),
         ] {

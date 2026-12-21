@@ -134,7 +134,7 @@ impl Journal {
     }
 }
 
-fn lookup<'a>(row: &'a Value, key: &str) -> Option<&'a Value> {
+pub(crate) fn lookup<'a>(row: &'a Value, key: &str) -> Option<&'a Value> {
     key.split('.').try_fold(row, |v, k| v.get(k))
 }
 pub(crate) fn field<'a>(row: &'a Value, key: &str) -> Option<&'a Value> {

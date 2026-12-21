@@ -1981,6 +1981,45 @@ async fn a_backend_that_disagrees_fails_and_one_without_the_row_never_passes() {
 }
 
 #[tokio::test]
+async fn a_backend_row_is_read_only_where_the_key_says() {
+    // Journal events are also searched in their payload. A backend row is not.
+    let row = r#"[{"id":1,"payload":{"status":"paid"}}]"#;
+    for (key, status) in [("status", Status::Fail), ("payload.status", Status::Pass)] {
+        let once =
+            format!("filter: {{{key}: paid}}, operator: count_equals, expected: 1, timeout_ms: 1");
+        let (_dir, p) = backend_world(vec![Some(row)], &once).await;
+        let (_tmp, _tx, r) = setup(&p);
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.status, status, "{key} {:?}", rep.errors);
+    }
+}
+
+#[tokio::test]
+async fn a_secret_returned_as_a_number_is_masked() {
+    let row = r#"[{"name":"Ada","pin":482915}]"#;
+    let pin = "filter: {name: Ada}, field: pin, operator: equals, expected: 1, timeout_ms: 1";
+    let (_dir, mut p) = backend_world(vec![Some(row)], pin).await;
+    p.scenarios.get_mut(CASE).unwrap().secrets = vec!["482915".into()];
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.assertions[0]["actual"], "[secret:1]");
+    for entry in fs::read_dir(&rep.directory).unwrap() {
+        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("482915"));
+    }
+}
+
+#[tokio::test]
+async fn a_backend_is_read_once_more_when_the_time_is_up() {
+    let paid = r#"[{"name":"Ada","total":{"minor":2450}}]"#;
+    let short = format!("{PAID}, timeout_ms: 100");
+    let (_dir, p) = backend_world(vec![Some("[]"), Some(paid)], &short).await;
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+}
+
+#[tokio::test]
 async fn an_unreadable_backend_is_an_error_and_a_silent_one_times_out() {
     let soon = format!("{PAID}, timeout_ms: 300");
     let (_dir, p) = backend_world(vec![Some("sorry, Ada")], &soon).await;

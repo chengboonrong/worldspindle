@@ -479,13 +479,23 @@ impl Runner {
             self.journal.rows(0)?
         };
         let read = rows.len();
-        let (actual, status) = evaluate(a.operator, &mut rows, &filter, &field, &expected);
+        let get: Get = if backend {
+            journal::lookup
+        } else {
+            journal::field
+        };
+        let (actual, status) = evaluate(a.operator, &mut rows, get, &filter, &field, &expected);
         let mut rec = json!({"id":id,"assertion":a,"actual":actual,"matches":rows.len(),"status":status,"provenance":a.source});
         if backend {
             // Nothing else records what the backend answered.
             rows.truncate(20);
             rec["read"] = json!(read);
             rec["rows"] = json!(rows);
+            self.journal.secrets.data(&mut rec["rows"]);
+            // A count is the engine's own number, never the backend's.
+            if !matches!(a.operator, Operator::CountEquals) {
+                self.journal.secrets.data(&mut rec["actual"]);
+            }
         }
         self.report.assertions.push(rec.clone());
         self.journal
@@ -494,26 +504,29 @@ impl Runner {
     }
 }
 
+/// Finds a dotted key in a row: `journal::field` also looks in an event's
+/// payload, `journal::lookup` only where the key says.
+type Get = for<'a> fn(&'a Value, &str) -> Option<&'a Value>;
+
 /// Keeps the matching rows and compares them with the expectation.
 fn evaluate(
     operator: Operator,
     rows: &mut Vec<Value>,
+    get: Get,
     filter: &Filter,
     field: &str,
     expected: &Value,
 ) -> (Option<Value>, Status) {
-    rows.retain(|r| journal::matches(r, filter));
+    rows.retain(|r| filter.iter().all(|(k, v)| get(r, k) == Some(v)));
     let actual = match operator {
         Operator::CountEquals => Some(json!(rows.len())),
-        Operator::Equals if rows.len() == 1 => journal::field(&rows[0], field)
+        Operator::Equals if rows.len() == 1 => get(&rows[0], field)
             .filter(|v| !v.is_array() && !v.is_object())
             .cloned(),
         Operator::Equals => None,
         Operator::SumEquals => rows
             .iter()
-            .try_fold(0i64, |acc, r| {
-                acc.checked_add(journal::field(r, field)?.as_i64()?)
-            })
+            .try_fold(0i64, |acc, r| acc.checked_add(get(r, field)?.as_i64()?))
             .map(Value::from),
     };
     let status = match &actual {
@@ -534,12 +547,20 @@ async fn poll(backend: &Backend, a: &Assertion) -> Result<Vec<Value>> {
         let rows = (backend.read(query).await)
             .map_err(|e| Error::Adapter(format!("{}: {e}", a.source)))?;
         let mut kept = rows.clone();
-        let (_, status) = evaluate(a.operator, &mut kept, &a.filter, field, &a.expected);
-        let next = Instant::now() + BACKEND_POLL;
-        if status == Status::Pass || next >= end {
+        let (_, status) = evaluate(
+            a.operator,
+            &mut kept,
+            journal::lookup,
+            &a.filter,
+            field,
+            &a.expected,
+        );
+        let now = Instant::now();
+        if status == Status::Pass || now >= end {
             return Ok(rows);
         }
-        sleep_until(next).await;
+        // The last read is at the end, not up to one interval before it.
+        sleep_until(end.min(now + BACKEND_POLL)).await;
     }
 }
 
