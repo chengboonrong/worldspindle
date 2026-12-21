@@ -210,6 +210,9 @@ pub struct Action {
     /// UI operations other than `launch_app`.
     #[serde(default)]
     pub selector: Option<Selector>,
+    /// tap only.
+    #[serde(default)]
+    pub expect_change: bool,
     /// `type_text` only.
     #[serde(default)]
     pub text: Option<String>,

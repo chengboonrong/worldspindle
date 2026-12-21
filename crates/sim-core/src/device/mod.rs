@@ -41,6 +41,8 @@ pub(crate) enum DeviceError {
     NotFound,
     #[error("the element is under the on-screen keyboard")]
     Covered,
+    #[error("the tap changed nothing on screen")]
+    Unchanged,
     #[error("cancelled")]
     Cancelled,
     /// A boot failed and so did the cleanup of what it had created.

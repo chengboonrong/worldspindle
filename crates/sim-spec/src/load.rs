@@ -452,6 +452,10 @@ impl Parser<'_> {
                     }),
                     "permissions are for launch_app, and iOS cannot set camera or notifications",
                 )?;
+                check(
+                    !a.expect_change || a.operation == Operation::Tap,
+                    "expect_change is only for tap",
+                )?;
                 if a.operation.is_ui() {
                     check(a.args.is_none(), "UI operations do not take args")?;
                     if matches!(a.operation, Operation::Swipe | Operation::ScrollTo) {

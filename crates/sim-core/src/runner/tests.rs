@@ -1634,6 +1634,102 @@ async fn expected_ambiguity_passes_without_errors() {
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);
 }
 
+async fn tap_greet(kind: &str, options: &str) -> (Report, Option<Value>) {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: press, action: {actor: phone, operation: tap, selector: {id: greet}OPTIONS}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: greeting, text: "Hello, "}, operator: count_equals, expected: COUNT}}
+"#
+    .replace("OPTIONS", options)
+    .replace("COUNT", if kind == "fake-dead" { "0" } else { "1" });
+    let (_dir, p) = app_world(kind, &steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    let completed = events(&rep)
+        .into_iter()
+        .find(|e| e["type"] == "action.completed" && e["causation_id"] == "press")
+        .map(|mut e| e["payload"].take());
+    (rep, completed)
+}
+
+#[tokio::test]
+async fn tap_expect_change_stops_at_the_first_change() {
+    let (rep, completed) = tap_greet("fake", ", expect_change: true").await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25"])
+    );
+    assert!(completed.unwrap().get("retapped").is_none());
+}
+
+#[tokio::test]
+async fn tap_expect_change_retries_once_at_the_same_center() {
+    let (rep, completed) = tap_greet("fake-deaf", ", expect_change: true, timeout_ms: 4000").await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25", "tap 50 25"])
+    );
+    assert_eq!(completed.unwrap()["retapped"], true);
+}
+
+#[tokio::test]
+async fn tap_expect_change_reports_an_ignored_retry() {
+    let (rep, completed) = tap_greet("fake-dead", ", expect_change: true, timeout_ms: 5000").await;
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(rep.steps[1]["outcome"], "error");
+    assert!(
+        rep.errors
+            .iter()
+            .any(|e| e.contains("the tap changed nothing on screen"))
+    );
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25", "tap 50 25"])
+    );
+    assert_eq!(completed.unwrap()["retapped"], true);
+}
+
+#[tokio::test]
+async fn tap_expect_change_can_expect_an_error() {
+    let (rep, _) = tap_greet(
+        "fake-dead",
+        ", expect_change: true, timeout_ms: 5000, expect_outcome: error",
+    )
+    .await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(rep.steps[1]["outcome"], "error");
+    assert!(rep.errors.is_empty());
+}
+
+#[tokio::test]
+async fn tap_without_expect_change_accepts_an_ignored_tap() {
+    let (rep, completed) = tap_greet("fake-dead", "").await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(rep.steps[1]["outcome"], "ok");
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25"])
+    );
+    assert_eq!(
+        completed.unwrap(),
+        json!({"operation":"tap","outcome":"ok","expected":"ok"})
+    );
+}
+
+#[tokio::test]
+async fn tap_expect_change_respects_the_step_deadline() {
+    let (rep, completed) = tap_greet("fake-dead", ", expect_change: true, timeout_ms: 800").await;
+    assert_eq!(rep.status, Status::Timeout);
+    assert_eq!(rep.steps[1]["outcome"], "timeout");
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25"])
+    );
+    assert!(completed.is_none());
+}
+
 #[tokio::test]
 async fn taps_wait_for_the_element_to_stop_moving_and_show_up() {
     let steps = r#"

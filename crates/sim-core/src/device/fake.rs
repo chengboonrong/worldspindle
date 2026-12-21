@@ -5,6 +5,8 @@
 //! two `greet` buttons, `fake-twin-field` two `name` fields, `fake-list` adds 30 scrollable rows,
 //! `fake-keyboard` covers a scrollable city field, `fake-pinned` keeps it in place,
 //! `fake-lag` shows half of the typed name in the next two reads,
+//! `fake-deaf` ignores the first tap on `greet` after launch,
+//! `fake-dead` ignores every tap on `greet`,
 //! `fake-slide` moves `greet` into place over the first three reads after launch,
 //! `fake-offscreen` shows it with an empty frame in those reads instead,
 //! `fake-noscreen` never reports a screen frame once launched,
@@ -47,6 +49,7 @@ struct State {
     stale: Option<(String, u8)>,
     /// `fake-slide`: reads left before `greet` stops moving.
     slide: u8,
+    ignored_greet: bool,
     name: String,
     city: String,
     greeting: String,
@@ -259,6 +262,9 @@ impl Fake {
             {
                 s.focused = Some(Field::City);
                 s.cursor = 0;
+            }
+            25 if self.kind == "fake-dead" || (self.kind == "fake-deaf" && !s.ignored_greet) => {
+                s.ignored_greet = true;
             }
             25 => s.greeting = format!("Hello, {}", s.name),
             _ => s.focused = None,
