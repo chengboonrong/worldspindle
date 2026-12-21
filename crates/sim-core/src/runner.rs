@@ -1,6 +1,7 @@
 use crate::{
     Error, Report, Result, Status,
     adapters::*,
+    backend::Backend,
     device::{Device, DeviceError, Element, Frame},
     journal::{self, Cause, Journal},
     protocol,
@@ -24,6 +25,12 @@ use tokio::{
     sync::{Mutex, Notify, watch},
     time::{Instant, sleep_until},
 };
+
+/// How long a backend assertion keeps reading by default, and how often.
+const BACKEND_MS: u64 = 2000;
+const BACKEND_POLL: Duration = Duration::from_millis(250);
+/// The most a single read may outlast the assertion's own time.
+const BACKEND_READ_MS: u64 = 5000;
 
 struct Runner {
     registry: Registry,
@@ -59,7 +66,7 @@ impl Runner {
         cancel: watch::Receiver<bool>,
     ) -> Result<Self> {
         let world = &package.world;
-        let registry = Registry::new(world);
+        let registry = Registry::new(package);
         let run_id = RunId(format!("run-{}-{}", journal::wall_ns(), std::process::id()));
         let dir = out.join(&run_id.0);
         fs::create_dir_all(out)?;
@@ -435,16 +442,17 @@ impl Runner {
         self.active = None;
         Ok(Status::Pass)
     }
-    /// `ui` holds the elements of a `ui:` source, read before the call.
+    /// `read` holds the rows of a `ui:` or `http-json` source, read before the call.
     fn assertion(
         &mut self,
         cause: Cause<'_>,
         id: &CommandId,
         a: &Assertion,
-        ui: Option<Vec<Value>>,
+        read: Option<Vec<Value>>,
     ) -> Result<Status> {
         // Journal rows are stored masked, so compare them with masked values.
-        let journal = ui.is_none() && !a.source.starts_with("resource:");
+        let journal = read.is_none() && !a.source.starts_with("resource:");
+        let backend = read.is_some() && a.source.starts_with("resource:");
         let (mut filter, mut expected) = (a.filter.clone(), a.expected.clone());
         let mut field = a.field.clone().unwrap_or_default();
         if journal {
@@ -452,7 +460,7 @@ impl Runner {
             self.journal.secrets.value(&mut expected);
             field = self.journal.secrets.text(&field);
         }
-        let mut rows = if let Some(rows) = ui {
+        let mut rows = if let Some(rows) = read {
             rows
         } else if let Some(key) = a.source.strip_prefix("resource:") {
             let snap = self
@@ -470,31 +478,68 @@ impl Runner {
         } else {
             self.journal.rows(0)?
         };
-        rows.retain(|r| journal::matches(r, &filter));
-        let field = field.as_str();
-        let actual = match a.operator {
-            Operator::CountEquals => Some(json!(rows.len())),
-            Operator::Equals if rows.len() == 1 => journal::field(&rows[0], field)
-                .filter(|v| !v.is_array() && !v.is_object())
-                .cloned(),
-            Operator::Equals => None,
-            Operator::SumEquals => rows
-                .iter()
-                .try_fold(0i64, |acc, r| {
-                    acc.checked_add(journal::field(r, field)?.as_i64()?)
-                })
-                .map(Value::from),
-        };
-        let status = match &actual {
-            None => Status::Inconclusive,
-            Some(v) if v == &expected => Status::Pass,
-            _ => Status::Fail,
-        };
-        let rec = json!({"id":id,"assertion":a,"actual":actual,"matches":rows.len(),"status":status,"provenance":a.source});
+        let read = rows.len();
+        let (actual, status) = evaluate(a.operator, &mut rows, &filter, &field, &expected);
+        let mut rec = json!({"id":id,"assertion":a,"actual":actual,"matches":rows.len(),"status":status,"provenance":a.source});
+        if backend {
+            // Nothing else records what the backend answered.
+            rows.truncate(20);
+            rec["read"] = json!(read);
+            rec["rows"] = json!(rows);
+        }
         self.report.assertions.push(rec.clone());
         self.journal
             .append(cause, "assertion.evaluated", "engine", rec)?;
         Ok(status)
+    }
+}
+
+/// Keeps the matching rows and compares them with the expectation.
+fn evaluate(
+    operator: Operator,
+    rows: &mut Vec<Value>,
+    filter: &Filter,
+    field: &str,
+    expected: &Value,
+) -> (Option<Value>, Status) {
+    rows.retain(|r| journal::matches(r, filter));
+    let actual = match operator {
+        Operator::CountEquals => Some(json!(rows.len())),
+        Operator::Equals if rows.len() == 1 => journal::field(&rows[0], field)
+            .filter(|v| !v.is_array() && !v.is_object())
+            .cloned(),
+        Operator::Equals => None,
+        Operator::SumEquals => rows
+            .iter()
+            .try_fold(0i64, |acc, r| {
+                acc.checked_add(journal::field(r, field)?.as_i64()?)
+            })
+            .map(Value::from),
+    };
+    let status = match &actual {
+        None => Status::Inconclusive,
+        Some(v) if v == expected => Status::Pass,
+        _ => Status::Fail,
+    };
+    (actual, status)
+}
+
+/// Reads a backend query until the assertion passes or its time is up, and
+/// returns the last rows. A failed read is not retried: it is no evidence.
+async fn poll(backend: &Backend, a: &Assertion) -> Result<Vec<Value>> {
+    let end = Instant::now() + Duration::from_millis(a.timeout_ms.unwrap_or(BACKEND_MS));
+    let query = a.query.as_deref().ok_or(AdapterError::Unsupported)?;
+    let field = a.field.as_deref().unwrap_or_default();
+    loop {
+        let rows = (backend.read(query).await)
+            .map_err(|e| Error::Adapter(format!("{}: {e}", a.source)))?;
+        let mut kept = rows.clone();
+        let (_, status) = evaluate(a.operator, &mut kept, &a.filter, field, &a.expected);
+        let next = Instant::now() + BACKEND_POLL;
+        if status == Status::Pass || next >= end {
+            return Ok(rows);
+        }
+        sleep_until(next).await;
     }
 }
 
@@ -684,6 +729,12 @@ impl Ctx<'_> {
         }
         first_error.map_or(Ok(Status::Pass), Err)
     }
+    /// The `http-json` resource an assertion reads, if it reads one.
+    fn backend(&self, a: &Assertion) -> Option<Rc<Backend>> {
+        let key = a.source.strip_prefix("resource:")?;
+        self.run.borrow().registry.backends.get(key).cloned()
+    }
+
     fn device(&self, id: &ActorId) -> Rc<Device> {
         let devices = self.devices.borrow();
         let (_, device) = devices
@@ -739,6 +790,10 @@ impl Ctx<'_> {
             Primitive::Barrier(b) => b.timeout_ms,
             // Reading a device's UI tree can take seconds on a busy host.
             Primitive::Assert(a) if a.source.starts_with("ui:") => 30_000,
+            // `poll` ends by itself. This only bounds its last read.
+            Primitive::Assert(a) if self.backend(a).is_some() => {
+                a.timeout_ms.unwrap_or(BACKEND_MS) + BACKEND_READ_MS
+            }
             _ => 2000,
         };
         let deadline = start + Duration::from_millis(timeout);
@@ -975,6 +1030,10 @@ impl Ctx<'_> {
                 news.await;
             },
             Primitive::Assert(a) => {
+                if let Some(backend) = self.backend(a) {
+                    let rows = poll(&backend, a).await?;
+                    return (self.run.borrow_mut()).assertion(cause, &step.id, a, Some(rows));
+                }
                 let ui = match a.source.strip_prefix("ui:") {
                     Some(actor) => {
                         let actor = ActorId(actor.into());

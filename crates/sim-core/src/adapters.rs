@@ -1,10 +1,13 @@
 //! The registry alone owns adapter state. Protocol servers share a resource's state
 //! behind a mutex that no await holds, so commits stay atomic.
-use crate::protocol::{self, Endpoint, Event, Task};
+use crate::{
+    backend::Backend,
+    protocol::{self, Endpoint, Event, Task},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sim_spec::*;
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::{collections::BTreeMap, net::SocketAddr, rc::Rc};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -261,7 +264,29 @@ impl Adapter for Printer {
     }
 }
 
+/// Assertions read a backend through `Registry::backends`. It has no state
+/// or fault of its own.
+struct HttpJsonAdapter;
+impl Adapter for HttpJsonAdapter {
+    fn describe(&self) -> &'static str {
+        "http-json"
+    }
+    fn probe_capabilities(&self) -> &'static [&'static str] {
+        &["rows"]
+    }
+    fn fidelity(&self) -> &'static str {
+        "real-runtime"
+    }
+    fn execute(&mut self, _: Request<'_>) -> Result<Reply> {
+        Err(AdapterError::Unsupported)
+    }
+    fn observe(&self) -> Option<Snapshot> {
+        None
+    }
+}
+
 pub(crate) struct Registry {
+    pub backends: BTreeMap<String, Rc<Backend>>,
     pub devices: BTreeMap<String, Box<dyn Adapter>>,
     pub order: Vec<String>,
     pub leases: Vec<String>,
@@ -269,7 +294,9 @@ pub(crate) struct Registry {
     pub events: mpsc::UnboundedReceiver<Event>,
 }
 impl Registry {
-    pub fn new(world: &World) -> Self {
+    pub fn new(package: &Package) -> Self {
+        let world = &package.world;
+        let mut backends = BTreeMap::new();
         let seed = world.world.seed;
         let (tx, events) = mpsc::unbounded_channel();
         let endpoints: BTreeMap<_, Endpoint> = world
@@ -304,6 +331,12 @@ impl Registry {
                         endpoint,
                         tx.clone(),
                     )),
+                    Resource::HttpJson(config) => {
+                        let headers = package.headers.get(id).cloned().unwrap_or_default();
+                        let backend = Backend::new(config.clone(), headers);
+                        backends.insert(id.0.clone(), Rc::new(backend));
+                        Box::new(HttpJsonAdapter)
+                    }
                 };
             devices.insert(id.0.clone(), device);
         }
@@ -326,6 +359,7 @@ impl Registry {
             order.push(actor.0.clone());
         }
         Self {
+            backends,
             devices,
             order,
             leases: vec![],

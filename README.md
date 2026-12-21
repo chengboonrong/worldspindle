@@ -15,6 +15,10 @@ The [Android diagnostics guide](docs/ANDROID.md) covers emulator discovery, scre
 
 `sim-cli run <world> --all --junit junit.xml` runs every scenario and writes JUnit XML, and `{secret_env: NAME}` variables keep test-account secrets out of scenario files and out of the evidence. See [docs/CI.md](docs/CI.md).
 
+## Checking the backend
+
+An `http-json` resource reads the app's own local backend, so a scenario can assert that the order really exists, once, with the right total. It sends only GET requests, only to this machine. See [docs/BACKEND.md](docs/BACKEND.md).
+
 ## v0.4 preview · Parallel actors
 
 The [two-till world](examples/restaurant-tills/world.yaml) runs two synthetic cashiers at once against one HTTP payment sandbox and one TCP printer. Each till reaches the sandbox through its own fault proxy. See [ADR 0005](docs/adr/0005-parallel-scheduler.md).

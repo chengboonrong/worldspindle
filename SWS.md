@@ -19,7 +19,8 @@ Versioned YAML validated in **two passes**:
 - `wait_for`: `{ event, timeout_ms, filter? }`
   - **Cursor semantics**: The runner maintains a monotonic journal sequence cursor (`last_seen_seq`, initialized to `0` at run start). When `wait_for` executes, it evaluates matching events with `sequence > cursor` (Wait-From-Cursor) so events emitted by the preceding step before `wait_for` begins are never missed, and advances `cursor` to the matched event's `sequence` so stale earlier events cannot satisfy later `wait_for` steps.
   - Runtime `capture` from `wait_for` is deferred post-v0.1; v0.1 scenarios use static `variables`.
-- `assert`: `{ source, query?, filter?, field?, operator, expected }`
+- `assert`: `{ source, query?, filter?, field?, operator, expected, timeout_ms? }`
+  - `timeout_ms` (1–60000, default 2000) is only for `http-json` resources, which are read again until the assertion passes or the time is up.
   - **Explicit `source` addressing**:
     - `journal`: Queries the append-only SQLite event journal (using `filter`, e.g., `type`, `actor_id`, payload fields).
     - `resource:<resource_id>`: Calls `Adapter::observe()` directly on the named resource (e.g., `resource:payment`, `resource:printer`) to verify independent ground truth rather than actor-reported state. `query` selects the resource collection/view (e.g., `captures`, `receipts`).
@@ -70,8 +71,9 @@ Deferred primitives: `branch`, `repeat`, `capture`, `checkpoint`.
 ## Resource adapters
 - **v0.1 in-process**: `payment-sandbox` (`currency`), `synthetic-printer` (`encoding: escpos`).
 - **v0.3 loopback protocol** ([ADR 0004](docs/adr/0004-protocol-resources.md)): `http-payment-sandbox` (`currency`), `escpos-tcp-printer` (`{}`), `tcp-fault-proxy` (`upstream`, which must name an `http-payment-sandbox`).
+- **Existing backend** ([ADR 0011](docs/adr/0011-backend-outcome-checks.md), [docs/BACKEND.md](docs/BACKEND.md)): `http-json` (`port`, `headers?`, `queries`) reads JSON rows with GET from a backend already running on this host. It cannot name another host and takes no faults.
 - **Fault effects**: `capture_then_drop_response` on either payment sandbox; `drop_response` on `tcp-fault-proxy`, scoped to traffic sent through it.
-- **Assertion queries**: `captures` on payment sandboxes, `receipts` on printers.
+- **Assertion queries**: `captures` on payment sandboxes, `receipts` on printers, the declared query names on `http-json`.
 
 ## Operators and outcomes
 - **v0.1 operators**: `equals`, `count_equals`, `sum_equals`.
