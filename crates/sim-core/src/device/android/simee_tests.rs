@@ -245,10 +245,10 @@ async fn type_text_sends_newlines_as_enter_and_never_to_the_shell() {
     assert_eq!(
         typed,
         [
-            "adb -s emulator-5554 shell input text first%sline",
+            "adb -s emulator-5554 shell input text 'first%sline'",
             "adb -s emulator-5554 shell input keyevent 66",
             "adb -s emulator-5554 shell input keyevent 66",
-            "adb -s emulator-5554 shell input text second",
+            "adb -s emulator-5554 shell input text 'second'",
         ]
     );
     app.shutdown().await.unwrap();
@@ -577,4 +577,22 @@ async fn press_back_sends_the_back_key() {
         ["adb -s emulator-5554 shell input keyevent 4"]
     );
     app.shutdown().await.unwrap();
+}
+
+#[test]
+fn quoted_text_reaches_the_device_shell_as_one_literal_word() {
+    for text in [
+        "Pa$$w0rd!",
+        "it's",
+        "'; reboot; '",
+        r#"a"b\c`id`$(id)|&;<>*?~"#,
+        "''",
+    ] {
+        // `adb shell` joins its arguments and a POSIX shell parses them.
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf %s {}", sh_quote(text))])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), text, "{text}");
+    }
 }

@@ -498,8 +498,10 @@ fn invalid_ui_steps() {
         ),
         ("selector: {text: Greet}", "selector: {}"),
         ("selector: {text: Greet}", "selector: {xpath: '//x'}"),
-        ("text: $who", "text: 'Ada; reboot'"),
-        ("text: $who", "text: 'Ada $HOME'"),
+        // Shell characters are typed literally (the Android driver quotes
+        // them); control characters and `input`'s `%s` are refused.
+        ("text: $who", "text: \"Ada\\tB\""),
+        ("text: $who", "text: 'a%sb'"),
         ("text: $who", "text: ''"),
         (", text: $who", ""),
         (
@@ -822,4 +824,21 @@ fn press_back_is_android_only() {
         err.contains("press_back needs an android-app actor"),
         "{err}"
     );
+}
+
+#[test]
+fn secret_variables_read_the_environment_and_reject_bad_shapes() {
+    // HOME is set wherever the tests run, and longer than four characters.
+    let home = std::env::var("HOME").unwrap();
+    let case = APP_CASE.replace("{who: Ada}", "{who: {secret_env: HOME}}");
+    let p = app_package(APP_WORLD, &case).unwrap();
+    assert_eq!(p.scenarios["case"].secrets, [home]);
+    for bad in [
+        "{who: {secret_env: home}}",
+        "{who: {secret_env: HOME, default: x}}",
+        "{who: {env: HOME}}",
+    ] {
+        let case = APP_CASE.replace("{who: Ada}", bad);
+        assert!(app_package(APP_WORLD, &case).is_err(), "{bad}");
+    }
 }

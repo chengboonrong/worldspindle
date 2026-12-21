@@ -17,12 +17,29 @@
       "minProperties": 0,
       "maxProperties": 64,
       "additionalProperties": {
-        "type": [
-          "integer",
-          "string",
-          "boolean"
-        ],
-        "maxLength": 128
+        "anyOf": [
+          {
+            "type": [
+              "integer",
+              "string",
+              "boolean"
+            ],
+            "maxLength": 128
+          },
+          {
+            "type": "object",
+            "properties": {
+              "secret_env": {
+                "type": "string",
+                "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"
+              }
+            },
+            "required": [
+              "secret_env"
+            ],
+            "additionalProperties": false
+          }
+        ]
       }
     },
     "steps": {

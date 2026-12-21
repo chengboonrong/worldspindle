@@ -1824,3 +1824,69 @@ fn typing_selects_the_field_over_a_heading_with_its_label() {
         Err(DeviceError::Ambiguous(2))
     ));
 }
+
+#[tokio::test]
+async fn secrets_are_masked_in_every_written_artifact() {
+    const SECRET: &str = "Hunter2-Pa$$";
+    // A wrong expectation puts the secret in a failed assertion and an error.
+    let steps = format!(
+        r#"
+  - {{id: launch, action: {{actor: phone, operation: launch_app}}}}
+  - {{id: type_pw, action: {{actor: phone, operation: type_text, selector: {{id: name}}, text: "{SECRET}"}}}}
+  - {{id: shown, assert: {{source: "ui:phone", query: elements, filter: {{id: name}}, field: text, operator: equals, expected: "{SECRET}"}}}}
+  - {{id: wrong, assert: {{source: "ui:phone", query: elements, filter: {{id: name}}, field: text, operator: equals, expected: "x {SECRET}"}}}}
+"#
+    );
+    let (_dir, mut p) = app_world("fake", &steps);
+    p.scenarios.get_mut(CASE).unwrap().secrets = vec![SECRET.into()];
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Fail, "{:?}", rep.errors);
+    let shown = rep.assertions.iter().find(|a| a["id"] == "shown").unwrap();
+    assert_eq!(shown["status"], "PASS");
+    assert_eq!(shown["actual"], "[secret:1]");
+    let text = serde_json::to_string(&rep).unwrap();
+    assert!(!text.contains(SECRET), "returned report");
+    let mut checked = 0;
+    for entry in fs::read_dir(&rep.directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "png") {
+            continue;
+        }
+        let bytes = fs::read(&path).unwrap();
+        let found = bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes());
+        assert!(!found, "{} holds the secret", path.display());
+        checked += 1;
+    }
+    // report, lock, both journals, UI dump and device log.
+    assert!(checked >= 6, "{checked}");
+    assert!(rep.artifacts.contains_key("phone-device.log"));
+}
+
+#[tokio::test]
+async fn journal_assertions_and_waits_match_secrets_through_the_mask() {
+    const SECRET: &str = "Hunter2-Pa$$";
+    // The ui assertion stores its expected value in the journal, masked.
+    let steps = format!(
+        r#"
+  - {{id: launch, action: {{actor: phone, operation: launch_app}}}}
+  - {{id: type_pw, action: {{actor: phone, operation: type_text, selector: {{id: name}}, text: "{SECRET}"}}}}
+  - {{id: shown, assert: {{source: "ui:phone", query: elements, filter: {{id: name}}, field: text, operator: equals, expected: "{SECRET}"}}}}
+  - {{id: seen, wait_for: {{event: assertion.evaluated, filter: {{assertion.expected: "{SECRET}"}}, timeout_ms: 2000}}}}
+  - {{id: once, assert: {{source: journal, filter: {{type: assertion.evaluated, assertion.expected: "{SECRET}"}}, operator: count_equals, expected: 1}}}}
+  - {{id: value, assert: {{source: journal, filter: {{type: assertion.evaluated, id: shown}}, field: assertion.expected, operator: equals, expected: "{SECRET}"}}}}
+  - {{id: other, assert: {{source: journal, filter: {{type: assertion.evaluated, assertion.expected: "not-the-secret"}}, operator: count_equals, expected: 0}}}}
+"#
+    );
+    let (_dir, mut p) = app_world("fake", &steps);
+    p.scenarios.get_mut(CASE).unwrap().secrets = vec![SECRET.into()];
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(
+        rep.status,
+        Status::Pass,
+        "{:?} {:?}",
+        rep.errors,
+        rep.assertions
+    );
+}

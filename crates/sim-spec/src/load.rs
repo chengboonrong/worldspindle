@@ -266,12 +266,45 @@ fn resolve(v: &mut Value, vars: &BTreeMap<String, Value>, path: &str) -> Result<
     Ok(())
 }
 
+/// Shorter secrets would mask ordinary text all over the evidence.
+const MIN_SECRET: usize = 4;
+
+/// Replaces each `{secret_env: NAME}` variable with that environment
+/// variable's value and returns the values. The schema has checked the shape.
+fn secrets(
+    name: &str,
+    vars: &mut BTreeMap<String, Value>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for (k, value) in vars.iter_mut() {
+        let Some(var) = value.get("secret_env").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = format!("{name}.variables.{k}");
+        let secret = env(var)
+            .ok_or_else(|| invalid(&path, format!("environment variable {var} is not set")))?;
+        if secret.chars().count() < MIN_SECRET {
+            return Err(invalid(
+                &path,
+                format!("{var} is shorter than {MIN_SECRET} characters"),
+            ));
+        }
+        *value = Value::String(secret.clone());
+        found.push(secret);
+    }
+    found.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    found.dedup();
+    Ok(found)
+}
+
 fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
-    let vars: BTreeMap<String, Value> = if v.get("variables").is_some() {
+    let mut vars: BTreeMap<String, Value> = if v.get("variables").is_some() {
         typed(name, v["variables"].take())?
     } else {
         BTreeMap::new()
     };
+    let secrets = secrets(name, &mut vars, |k| std::env::var(k).ok())?;
     for (k, value) in &vars {
         resolve(&mut value.clone(), &vars, &format!("{name}.variables.{k}"))?
     }
@@ -286,6 +319,7 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
     Ok(Scenario {
         id: typed(name, v["id"].take())?,
         steps,
+        secrets,
     })
 }
 
@@ -584,14 +618,15 @@ fn selector_text(s: &str) -> bool {
 }
 /// Text a scenario may type. The alphabet stays safe in the device shell that
 /// `adb shell input text` runs through.
-/// `\n` types Return; Android sends each line on its own, so no line may
-/// start with a dash either.
+/// Printable ASCII and `\n`, which types Return. The Android driver quotes
+/// each line for the device shell. Android sends lines on their own, so no
+/// line may start with a dash, which `input` or `idb` would read as an
+/// option. `input text` reads `%s` as a space, so that pair is refused.
 pub fn ui_text(s: &str) -> bool {
-    // A leading dash would read as an option to `input` or `idb`.
     (1..=128).contains(&s.len())
         && !s.split('\n').any(|line| line.starts_with('-'))
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b" _.,@-\n".contains(&c))
+        && !s.contains("%s")
+        && s.bytes().all(|c| c == b'\n' || (b' '..=b'~').contains(&c))
 }
 fn scalar(v: &Value) -> bool {
     v.is_i64() || v.is_boolean() || v.as_str().is_some_and(|s| s.len() <= 128)
@@ -602,12 +637,66 @@ fn valid_filter(f: &Filter) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
     #[test]
-    fn ui_text_allows_newlines_but_no_dash_at_any_line_start() {
-        for ok in ["Ada", "first line\nsecond line", "a\n\nb", "a-b\nc-d"] {
+    fn secret_variables_take_their_environment_value() {
+        let env = |k: &str| match k {
+            "PW" => Some("hunter22".to_owned()),
+            "TOKEN" => Some("tok-1234567".to_owned()),
+            "SHORT" => Some("abc".to_owned()),
+            _ => None,
+        };
+        let mut vars: BTreeMap<String, serde_json::Value> = [
+            ("pw".to_owned(), json!({"secret_env": "PW"})),
+            ("token".to_owned(), json!({"secret_env": "TOKEN"})),
+            ("again".to_owned(), json!({"secret_env": "PW"})),
+            ("plain".to_owned(), json!("Ada")),
+        ]
+        .into();
+        let found = super::secrets("s", &mut vars, env).unwrap();
+        // Longest first, so a secret inside another is masked after it.
+        assert_eq!(found, ["tok-1234567", "hunter22"]);
+        assert_eq!(vars["pw"], "hunter22");
+        assert_eq!(vars["again"], "hunter22");
+        assert_eq!(vars["plain"], "Ada");
+
+        let mut missing = [("pw".to_owned(), json!({"secret_env": "NOPE"}))].into();
+        let err = super::secrets("s", &mut missing, env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOPE is not set"), "{err}");
+        let mut short = [("pw".to_owned(), json!({"secret_env": "SHORT"}))].into();
+        let err = super::secrets("s", &mut short, env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("shorter than 4"), "{err}");
+    }
+
+    #[test]
+    fn ui_text_allows_printable_ascii_and_newlines_but_no_dash_at_any_line_start() {
+        let symbols = r#"Pa$$w0rd!#&'"\`;|<>(){}[]*?~^=+%"#;
+        for ok in [
+            "Ada",
+            "first line\nsecond line",
+            "a\n\nb",
+            "a-b\nc-d",
+            symbols,
+        ] {
             assert!(super::ui_text(ok), "{ok:?}");
         }
-        for bad in ["-a", "a\n-b", "a\tb", "a\rb", "a;b", "", &"a".repeat(129)] {
+        for bad in [
+            "-a",
+            "a\n-b",
+            "a\tb",
+            "a\rb",
+            "a%sb",
+            "café",
+            "a\u{7f}",
+            "",
+            &"a".repeat(129),
+        ] {
             assert!(!super::ui_text(bad), "{bad:?}");
         }
     }

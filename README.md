@@ -11,6 +11,10 @@ cargo run --locked -p sim-cli -- run examples/greeter/world-ios.yaml --scenario 
 
 The [Android diagnostics guide](docs/ANDROID.md) covers emulator discovery, screen and UI capture, PID-specific logcat and interactive scrcpy mirroring. Run `cargo run --locked -p sim-cli -- android devices` to check your local tools.
 
+## In CI
+
+`sim-cli run <world> --all --junit junit.xml` runs every scenario and writes JUnit XML, and `{secret_env: NAME}` variables keep test-account secrets out of scenario files and out of the evidence. See [docs/CI.md](docs/CI.md).
+
 ## v0.4 preview · Parallel actors
 
 The [two-till world](examples/restaurant-tills/world.yaml) runs two synthetic cashiers at once against one HTTP payment sandbox and one TCP printer. Each till reaches the sandbox through its own fault proxy. See [ADR 0005](docs/adr/0005-parallel-scheduler.md).

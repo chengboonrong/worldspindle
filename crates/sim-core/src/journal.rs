@@ -31,6 +31,8 @@ pub(crate) struct Journal {
     seq: i64,
     /// Wakes every waiter after each append.
     pub news: Arc<Notify>,
+    /// Masked in every event before it is stored.
+    pub secrets: crate::redact::Secrets,
 }
 impl Journal {
     pub fn new(path: &Path, run: RunId, world: WorldId, actor: Option<ActorId>) -> Result<Self> {
@@ -47,6 +49,7 @@ impl Journal {
             start: Instant::now(),
             seq: 0,
             news: Arc::default(),
+            secrets: Default::default(),
         })
     }
     pub fn append(
@@ -76,8 +79,9 @@ impl Journal {
         fidelity: &str,
         occurred_at: u64,
         cause: Cause<'_>,
-        payload: Value,
+        mut payload: Value,
     ) -> Result<()> {
+        self.secrets.value(&mut payload);
         let seq = self.seq + 1;
         let actor = cause.actor.or(self.actor.as_ref());
         let event = json!({
@@ -107,11 +111,14 @@ impl Journal {
     }
     /// The sequence of the first matching event after `cursor`.
     // ponytail: every wake rescans the rows after the cursor; filter on type in SQL if busy worlds slow waits.
+    /// Events are stored masked, so the filter is masked the same way.
     pub fn consume(&self, cursor: i64, kind: &str, filter: &Filter) -> Result<Option<i64>> {
+        let mut filter = filter.clone();
+        filter.values_mut().for_each(|v| self.secrets.value(v));
         Ok(self
             .rows(cursor)?
             .iter()
-            .find(|row| row["type"] == kind && matches(row, filter))
+            .find(|row| row["type"] == kind && matches(row, &filter))
             .map(|row| row["sequence"].as_i64().expect("stored sequence")))
     }
     pub fn export(self, path: &Path) -> Result<()> {
