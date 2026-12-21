@@ -1247,21 +1247,11 @@ fn assert_released(rep: &Report, ids: &[&str]) {
 
 #[tokio::test]
 async fn boots_overlap() {
-    // Same scenario with instant boots gives the step cost; three 300 ms boots
-    // then add about 300 ms when they overlap and 900 ms when they do not.
-    async fn timed(kind: &str) -> Duration {
-        let (_dir, p) = boot_world(kind, kind, kind);
-        let (_tmp, _tx, r) = setup(&p);
-        let start = std::time::Instant::now();
-        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
-        assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
-        start.elapsed()
-    }
-    let instant = timed("fake").await;
-    let slow = timed("fake-slow").await;
-    let boots = slow.saturating_sub(instant);
-    assert!(boots >= Duration::from_millis(250), "{boots:?}");
-    assert!(boots < Duration::from_millis(600), "{boots:?}");
+    let (_dir, p) = boot_world("fake-slow", "fake-slow", "fake-slow");
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(crate::device::fake::SLOW_BOOTS.with(|b| b.get()), (0, 3));
 }
 
 #[tokio::test]

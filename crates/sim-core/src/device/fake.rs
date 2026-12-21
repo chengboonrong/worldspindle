@@ -68,16 +68,28 @@ fn byte(s: &str, i: usize) -> usize {
     s.char_indices().nth(i).map_or(s.len(), |(b, _)| b)
 }
 
+thread_local! {
+    /// Slow boots in flight on this thread, and the most seen at once. Each
+    /// `#[tokio::test]` runs on its own thread, so tests do not share it.
+    pub static SLOW_BOOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 impl Fake {
     pub async fn boot(
         spec: &sim_spec::AndroidApp,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(super::Device, Value)> {
         if matches!(spec.avd.as_str(), "fake-slow" | "fake-slow-noboot") {
-            tokio::select! {
-                Ok(_) = cancel.wait_for(|c| *c) => return Err(Error::Cancelled),
-                () = tokio::time::sleep(Duration::from_millis(300)) => {}
-            }
+            SLOW_BOOTS.with(|b| {
+                let (now, peak) = b.get();
+                b.set((now + 1, peak.max(now + 1)));
+            });
+            let waited = tokio::select! {
+                Ok(_) = cancel.wait_for(|c| *c) => Err(Error::Cancelled),
+                () = tokio::time::sleep(Duration::from_millis(300)) => Ok(()),
+            };
+            SLOW_BOOTS.with(|b| b.set((b.get().0 - 1, b.get().1)));
+            waited?;
         }
         if matches!(spec.avd.as_str(), "fake-noboot" | "fake-slow-noboot") {
             return Err(Error::BootTimeout);

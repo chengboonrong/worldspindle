@@ -311,7 +311,7 @@ After rebasing onto `main` with #10 (permissions), 21 December 2026: `cargo fmt`
 
 A run now boots all its app actors at the same time and records them in actor order. SDK emulator ports are reserved process-wide, so two concurrent SDK boots cannot pick the same port.
 
-`cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed. `cargo test --workspace --locked` gave 150 passed, 0 failed, 4 ignored. `boots_overlap` compares three 300 ms fake boots with instant ones; when `join_boots` was changed to await the boots one by one, the extra time was 906 ms and the test failed.
+`cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed. `cargo test --workspace --locked` gave 150 passed, 0 failed, 4 ignored. `boots_overlap` counts how many of three 300 ms fake boots are in flight at once and expects 3; when `join_boots` was changed to await the boots one by one, the peak was 1 and the test failed. An earlier wall-clock version of the test failed on the hosted runner, so the test no longer measures time.
 
 Live, macOS with Simee (`ws_simee_golden`) and an iOS simulator, alternating `main` and this branch on `both_platforms_in_one_world`, each run started at load under 15:
 
