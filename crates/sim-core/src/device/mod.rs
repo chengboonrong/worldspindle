@@ -39,6 +39,8 @@ pub(crate) enum DeviceError {
     Ambiguous(usize),
     #[error("reached the end of the content without a visible match")]
     NotFound,
+    #[error("the tap changed nothing on screen")]
+    Unchanged,
     #[error("cancelled")]
     Cancelled,
     /// A boot failed and so did the cleanup of what it had created.

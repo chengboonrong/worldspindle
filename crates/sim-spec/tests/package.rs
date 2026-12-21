@@ -533,6 +533,50 @@ fn invalid_ui_steps() {
 }
 
 #[test]
+fn tap_expect_change_defaults_to_false_and_accepts_booleans() {
+    for (field, expected) in [
+        ("", false),
+        (", expect_change: false", false),
+        (", expect_change: true", true),
+        (", expect_change: $check", true),
+    ] {
+        let case = APP_CASE
+            .replace("{who: Ada}", "{who: Ada, check: true}")
+            .replace("operation: tap", &format!("operation: tap{field}"));
+        let p = app_package(APP_WORLD, &case).unwrap();
+        let Primitive::Action(a) = &p.scenarios["case"].steps[2].primitive else {
+            panic!("action")
+        };
+        assert_eq!(a.expect_change, expected, "{field}");
+    }
+}
+
+#[test]
+fn invalid_expect_change() {
+    for action in [
+        "type_text, selector: {id: name}, text: Ada, expect_change: true",
+        "swipe, direction: up, expect_change: true",
+        "wait_for_element, selector: {id: greet}, expect_change: true",
+    ] {
+        let case = APP_CASE.replace("operation: launch_app", &format!("operation: {action}"));
+        let err = app_package(APP_WORLD, &case).unwrap_err().to_string();
+        assert!(
+            err.contains("expect_change is only for tap"),
+            "{action}: {err}"
+        );
+    }
+    // The schema checks literals, and the typed pass checks resolved variables.
+    for (value, reason) in [("'true'", "/action/expect_change"), ("$who", "boolean")] {
+        let case = APP_CASE.replace(
+            "operation: tap",
+            &format!("operation: tap, expect_change: {value}"),
+        );
+        let err = app_package(APP_WORLD, &case).unwrap_err().to_string();
+        assert!(err.contains(reason), "{value}: {err}");
+    }
+}
+
+#[test]
 fn swipe_and_scroll_steps() {
     let case = r#"sws_version: "0.1.0"
 id: case

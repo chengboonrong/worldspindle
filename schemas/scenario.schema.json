@@ -69,6 +69,12 @@
                 { "$ref": "#/$defs/variable" }
               ]
             },
+            "expect_change": {
+              "anyOf": [
+                { "type": "boolean" },
+                { "$ref": "#/$defs/variable" }
+              ]
+            },
             "direction": {
               "anyOf": [
                 { "enum": ["up", "down", "left", "right"] },

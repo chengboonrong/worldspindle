@@ -1072,6 +1072,7 @@ impl Ctx<'_> {
             accepted["permissions"] = json!(permissions);
         }
         (self.run.borrow_mut().journal).append(cause, "action.accepted", &a.actor.0, accepted)?;
+        let mut retapped = false;
         let done = async {
             match (a.operation, &a.selector, a.direction) {
                 (Operation::LaunchApp, _, _) => {
@@ -1094,9 +1095,22 @@ impl Ctx<'_> {
                 }
                 (Operation::Tap | Operation::TypeText, Some(s), _) => {
                     let field = a.operation == Operation::TypeText;
-                    device
-                        .tap(find_still(&device, s, field).await?.center())
-                        .await?;
+                    let center = find_still(&device, s, field).await?.center();
+                    let before = if a.operation == Operation::Tap && a.expect_change {
+                        Some(device.elements().await?)
+                    } else {
+                        None
+                    };
+                    device.tap(center).await?;
+                    if let Some(before) = before
+                        && !wait_for_change(&device, &before).await?
+                    {
+                        device.tap(center).await?;
+                        retapped = true;
+                        if !wait_for_change(&device, &before).await? {
+                            return Err(DeviceError::Unchanged);
+                        }
+                    }
                     if let Some(text) = &a.text {
                         device.type_text(text).await?;
                     }
@@ -1117,7 +1131,9 @@ impl Ctx<'_> {
             Err(DeviceError::Cancelled) => Outcome::Cancelled,
             Err(e) => {
                 let out = match e {
-                    DeviceError::Ambiguous(_) | DeviceError::NotFound => Outcome::Error,
+                    DeviceError::Ambiguous(_) | DeviceError::NotFound | DeviceError::Unchanged => {
+                        Outcome::Error
+                    }
                     _ => Outcome::RuntimeUnavailable,
                 };
                 if !a.expect_outcome.allows(out) {
@@ -1128,8 +1144,11 @@ impl Ctx<'_> {
             }
         };
         outcome.set(Some(result));
-        let completed =
+        let mut completed =
             json!({"operation":a.operation,"outcome":result,"expected":a.expect_outcome});
+        if retapped {
+            completed["retapped"] = json!(true);
+        }
         (self.run.borrow_mut().journal).append(cause, "action.completed", &a.actor.0, completed)?;
         Ok(match result {
             Outcome::Cancelled => Status::Cancelled,
@@ -1190,6 +1209,21 @@ async fn find_still(
         }
         last = now;
     }
+}
+
+const CHANGE_WINDOW: Duration = Duration::from_secs(2);
+
+async fn wait_for_change(device: &Device, before: &[Element]) -> crate::device::Result<bool> {
+    tokio::time::timeout(CHANGE_WINDOW, async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if device.elements().await? != before {
+                return Ok(true);
+            }
+        }
+    })
+    .await
+    .unwrap_or(Ok(false))
 }
 
 /// Polls until a dump has the screen frame, which it can lack mid-transition,
