@@ -91,6 +91,24 @@ pub(crate) async fn assert_refused(addr: std::net::SocketAddr) {
     panic!("{addr} never refused a connection");
 }
 
+/// Writes an executable script without this process ever holding it open
+/// for writing. A child forked by another test thread inherits any open
+/// descriptor until its exec, and Linux refuses to run a file that some
+/// process has open for writing ("Text file busy"). `cp` writes it instead.
+#[cfg(all(test, unix))]
+pub(crate) fn write_executable(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let source = path.with_extension("script");
+    std::fs::write(&source, script).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(copied.success(), "cp {}", path.display());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]

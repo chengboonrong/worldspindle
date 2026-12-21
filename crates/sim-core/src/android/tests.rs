@@ -76,10 +76,9 @@ async fn process_deadline_cancellation_and_output_cap() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cancelling_a_live_dump_releases_its_directory() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let adb = temp.path().join("adb");
-    fs::write(
+    crate::write_executable(
         &adb,
         r#"#!/bin/sh
 set -eu
@@ -90,9 +89,7 @@ case "$4" in
  *) exit 11;;
 esac
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&adb, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let (tx, cancel) = watch::channel(false);
     let android = Android {
         tools: Tools {
