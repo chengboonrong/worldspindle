@@ -31,6 +31,8 @@ pub(crate) struct Journal {
     seq: i64,
     /// Wakes every waiter after each append.
     pub news: Arc<Notify>,
+    /// Masked in every event before it is stored.
+    pub secrets: crate::redact::Secrets,
 }
 impl Journal {
     pub fn new(path: &Path, run: RunId, world: WorldId, actor: Option<ActorId>) -> Result<Self> {
@@ -47,6 +49,7 @@ impl Journal {
             start: Instant::now(),
             seq: 0,
             news: Arc::default(),
+            secrets: Default::default(),
         })
     }
     pub fn append(
@@ -80,7 +83,7 @@ impl Journal {
     ) -> Result<()> {
         let seq = self.seq + 1;
         let actor = cause.actor.or(self.actor.as_ref());
-        let event = json!({
+        let mut event = json!({
             "schema_version":"0.1.0","event_id":EventId(format!("{}-{seq}",self.run)),
             "run_id":self.run,"world_id":self.world,"sequence":seq,"actor_id":actor,
             "type":kind,"occurred_at":occurred_at,"observed_at":wall_ns(),
@@ -88,6 +91,7 @@ impl Journal {
             "correlation_id":self.run,"causation_id":cause.step,
             "provenance":{"source":origin,"fidelity":fidelity},"payload":payload
         });
+        self.secrets.value(&mut event);
         self.db.execute(
             "INSERT INTO events(sequence,event) VALUES(?1,?2)",
             params![seq, event.to_string()],
@@ -107,11 +111,13 @@ impl Journal {
     }
     /// The sequence of the first matching event after `cursor`.
     // ponytail: every wake rescans the rows after the cursor; filter on type in SQL if busy worlds slow waits.
+    /// Events are stored masked, so the filter is masked the same way.
     pub fn consume(&self, cursor: i64, kind: &str, filter: &Filter) -> Result<Option<i64>> {
+        let (filter, kind) = (self.secrets.filter(filter), self.secrets.text(kind));
         Ok(self
             .rows(cursor)?
             .iter()
-            .find(|row| row["type"] == kind && matches(row, filter))
+            .find(|row| row["type"] == kind && matches(row, &filter))
             .map(|row| row["sequence"].as_i64().expect("stored sequence")))
     }
     pub fn export(self, path: &Path) -> Result<()> {

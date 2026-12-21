@@ -360,6 +360,7 @@ fn ios_greeter_end_to_end() {
     let pkg = package("ios", "Greeter.app");
     for scenario in [
         "greet",
+        "symbols",
         "scroll",
         "clear",
         "permission_preset",
@@ -385,6 +386,7 @@ fn android_greeter_end_to_end() {
     let pkg = package("android", "greeter.apk");
     for scenario in [
         "greet",
+        "symbols",
         "scroll",
         "clear",
         "back",

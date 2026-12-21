@@ -1,4 +1,5 @@
 mod android;
+mod junit;
 use clap::{Parser, Subcommand};
 use sim_core::Status;
 use std::{path::PathBuf, process::ExitCode};
@@ -30,13 +31,21 @@ enum Command {
     Android(android::AndroidCommand),
     /// Validate a world and every listed scenario without provisioning.
     Validate { world: PathBuf },
-    /// Run one scenario by ID. Each run writes a fresh directory under --out.
+    /// Run one scenario by ID, or every scenario with --all. Each run writes
+    /// a fresh directory under --out. The exit code is the worst run's: 0 all
+    /// passed, 1 an assertion failed, 2 anything else.
     Run {
         world: PathBuf,
-        #[arg(short, long)]
-        scenario: String,
+        #[arg(short, long, required_unless_present = "all", conflicts_with = "all")]
+        scenario: Option<String>,
+        /// Run every scenario the world lists, one after another, in ID order.
+        #[arg(long)]
+        all: bool,
         #[arg(long, default_value = "runs")]
         out: PathBuf,
+        /// Also write a JUnit XML report to this file, for CI.
+        #[arg(long)]
+        junit: Option<PathBuf>,
     },
 }
 #[tokio::main(flavor = "current_thread")]
@@ -73,8 +82,10 @@ async fn main() -> ExitCode {
         Command::Run {
             world,
             scenario,
+            all: _,
             out,
-        } => (world, Some((scenario, out))),
+            junit,
+        } => (world, Some((scenario, out, junit))),
     };
     let package = match sim_spec::load(path) {
         Ok(p) => p,
@@ -88,7 +99,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Some((scenario, out)) = run else {
+    let Some((scenario, out, junit)) = run else {
         println!(
             "VALID {} ({})",
             package.world.metadata.id,
@@ -101,41 +112,96 @@ async fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     };
+    let all = scenario.is_none();
+    let ids: Vec<String> = match scenario {
+        Some(id) => vec![id],
+        None => package.scenarios.keys().cloned().collect(),
+    };
     let (tx, rx) = watch::channel(false);
     let signal = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             let _ = tx.send(true);
         }
     });
-    let result = sim_core::run(&package, &scenario, &out, rx).await;
-    signal.abort();
-    match result {
-        Ok(report) => {
-            println!(
-                "{} {}\n{}",
-                serde_json::to_value(report.status)
-                    .unwrap()
-                    .as_str()
-                    .unwrap(),
-                scenario,
-                report.directory.join("report.json").display()
-            );
-            for row in report.assertions {
-                println!(
-                    "  {}  expected {}  observed {}",
-                    row["id"].as_str().unwrap_or("?"),
-                    row["assertion"]["expected"],
-                    row["actual"]
-                )
-            }
-            for error in report.errors {
-                eprintln!("{error}")
-            }
-            ExitCode::from(report.status.exit_code())
+    let mut worst = 0;
+    let mut cases = Vec::new();
+    for id in ids {
+        // After Ctrl-C, the scenarios not yet started are skipped.
+        if *rx.borrow() {
+            worst = worst.max(Status::Cancelled.exit_code());
+            cases.push(junit::Case {
+                name: id,
+                status: "SKIPPED".into(),
+                seconds: 0.0,
+                detail: vec!["not started: the suite was cancelled".into()],
+                out: None,
+            });
+            continue;
         }
-        Err(e) => {
-            eprintln!("ERROR {e}");
-            ExitCode::from(Status::Error.exit_code())
+        let case = match sim_core::run(&package, &id, &out, rx.clone()).await {
+            Ok(report) => {
+                let status = serde_json::to_value(report.status).unwrap();
+                let status = status.as_str().unwrap().to_owned();
+                let path = report.directory.join("report.json").display().to_string();
+                println!("{status} {id}\n{path}");
+                let mut detail = Vec::new();
+                for row in &report.assertions {
+                    let line = format!(
+                        "  {}  expected {}  observed {}",
+                        row["id"].as_str().unwrap_or("?"),
+                        row["assertion"]["expected"],
+                        row["actual"]
+                    );
+                    println!("{line}");
+                    if row["status"] != "PASS" {
+                        detail.push(line.trim_start().to_owned());
+                    }
+                }
+                for error in &report.errors {
+                    eprintln!("{error}");
+                    detail.push(error.clone());
+                }
+                worst = worst.max(report.status.exit_code());
+                junit::Case {
+                    name: id,
+                    status,
+                    seconds: report.duration_ms as f64 / 1000.0,
+                    detail,
+                    out: Some(path),
+                }
+            }
+            Err(e) => {
+                eprintln!("ERROR {id}: {e}");
+                worst = worst.max(Status::Error.exit_code());
+                junit::Case {
+                    name: id,
+                    status: "ERROR".into(),
+                    seconds: 0.0,
+                    detail: vec![e.to_string()],
+                    out: None,
+                }
+            }
+        };
+        cases.push(case);
+    }
+    signal.abort();
+    if all {
+        let count = |s: &str| cases.iter().filter(|c| c.status == s).count();
+        println!(
+            "SUITE {}: {} run, {} passed, {} failed, {} other",
+            package.world.metadata.id,
+            cases.len(),
+            count("PASS"),
+            count("FAIL"),
+            cases.len() - count("PASS") - count("FAIL")
+        );
+    }
+    if let Some(path) = junit {
+        let xml = junit::render(&package.world.metadata.id.0, &cases);
+        if let Err(e) = std::fs::write(&path, xml) {
+            eprintln!("ERROR writing {}: {e}", path.display());
+            return ExitCode::from(Status::Error.exit_code());
         }
     }
+    ExitCode::from(worst)
 }

@@ -34,6 +34,12 @@ const SMALL: u64 = 64 * 1024;
 const SDK_PORTS: RangeInclusive<u16> = 5554..=5616;
 const SIMEE_PORTS: &str = "5618-5680";
 
+/// One word for a POSIX shell: single quotes, with each `'` closed, escaped
+/// and reopened.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
 fn adb_err(step: &'static str) -> impl FnOnce(AndroidError) -> Error {
     move |e| match e {
         AndroidError::Cancelled => Error::Cancelled,
@@ -378,14 +384,16 @@ impl App {
             }
             sleep(Duration::from_millis(100)).await;
         }
-        // `input text` reads %s as a space. A newline never reaches the
-        // shell: it is sent as KEYCODE_ENTER (66) between lines.
+        // A newline never reaches the shell: it is sent as KEYCODE_ENTER (66)
+        // between lines. Each line is quoted for the device shell, which
+        // `adb shell` hands its arguments to, and `input text` reads %s as a
+        // space.
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
                 self.shell(&["input", "keyevent", "66"]).await?;
             }
             if !line.is_empty() {
-                self.shell(&["input", "text", &line.replace(' ', "%s")])
+                self.shell(&["input", "text", &sh_quote(&line.replace(' ', "%s"))])
                     .await?;
             }
         }

@@ -238,59 +238,127 @@ fn app_hash(path: &Path) -> Result<String> {
 }
 
 // Variable declarations are scalar. Follow whole-value aliases even in unused declarations.
-fn resolve(v: &mut Value, vars: &BTreeMap<String, Value>, path: &str) -> Result<()> {
+// A secret's value is never read as a reference, even when it starts with `$`.
+fn resolve(
+    v: &mut Value,
+    vars: &BTreeMap<String, Value>,
+    secret: &BTreeSet<String>,
+    path: &str,
+) -> Result<()> {
     match v {
         Value::Object(map) => {
             for (k, item) in map {
-                resolve(item, vars, &format!("{path}.{k}"))?
+                resolve(item, vars, secret, &format!("{path}.{k}"))?
             }
         }
         Value::Array(a) => {
             for (i, item) in a.iter_mut().enumerate() {
-                resolve(item, vars, &format!("{path}[{i}]"))?
+                resolve(item, vars, secret, &format!("{path}[{i}]"))?
             }
         }
         _ => {
             let mut seen = BTreeSet::new();
             while let Some(key) = v.as_str().and_then(|s| s.strip_prefix('$')) {
-                if !seen.insert(key.to_owned()) {
+                let key = key.to_owned();
+                if !seen.insert(key.clone()) {
                     return Err(invalid(path, "variable cycle"));
                 }
                 *v = vars
-                    .get(key)
+                    .get(&key)
                     .ok_or_else(|| invalid(path, format!("undefined variable ${key}")))?
-                    .clone()
+                    .clone();
+                if secret.contains(&key) {
+                    break;
+                }
             }
         }
     }
     Ok(())
 }
 
+/// Shorter secrets would mask ordinary text all over the evidence.
+const MIN_SECRET: usize = 4;
+
+/// Replaces each `{secret_env: NAME}` variable with that environment
+/// variable's value and returns the values. The schema has checked the shape.
+fn secrets(
+    name: &str,
+    vars: &mut BTreeMap<String, Value>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for (k, value) in vars.iter_mut() {
+        let Some(var) = value.get("secret_env").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = format!("{name}.variables.{k}");
+        let secret = env(var)
+            .ok_or_else(|| invalid(&path, format!("environment variable {var} is not set")))?;
+        if secret.chars().any(char::is_control) {
+            // A pasted trailing newline would be typed as Return and never masked.
+            return Err(invalid(&path, format!("{var} holds a control character")));
+        }
+        if secret.chars().count() < MIN_SECRET {
+            return Err(invalid(
+                &path,
+                format!("{var} is shorter than {MIN_SECRET} characters"),
+            ));
+        }
+        *value = Value::String(secret.clone());
+        found.push(secret);
+    }
+    found.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    found.dedup();
+    Ok(found)
+}
+
 fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
-    let vars: BTreeMap<String, Value> = if v.get("variables").is_some() {
+    let mut vars: BTreeMap<String, Value> = if v.get("variables").is_some() {
         typed(name, v["variables"].take())?
     } else {
         BTreeMap::new()
     };
-    for (k, value) in &vars {
-        resolve(&mut value.clone(), &vars, &format!("{name}.variables.{k}"))?
+    let secret: BTreeSet<String> = (vars.iter())
+        .filter(|(_, v)| v.get("secret_env").is_some())
+        .map(|(k, _)| k.clone())
+        .collect();
+    let secrets = secrets(name, &mut vars, |k| std::env::var(k).ok())?;
+    // An error may quote a value, so no secret reaches the CLI through one.
+    let hide = |e: SpecError| match e {
+        SpecError::Invalid(path, msg) => SpecError::Invalid(
+            path,
+            (secrets.iter()).fold(msg, |m, s| m.replace(s.as_str(), "[secret]")),
+        ),
+        e => e,
+    };
+    for (k, value) in vars.iter().filter(|(k, _)| !secret.contains(*k)) {
+        resolve(
+            &mut value.clone(),
+            &vars,
+            &secret,
+            &format!("{name}.variables.{k}"),
+        )
+        .map_err(hide)?
     }
     let mut parser = Parser {
         vars,
+        secret,
         w,
         ids: BTreeSet::new(),
         faults: BTreeSet::new(),
         active: None,
     };
-    let steps = parser.steps(&format!("{name}.steps"), v["steps"].take(), false)?;
+    let steps = (parser.steps(&format!("{name}.steps"), v["steps"].take(), false)).map_err(hide)?;
     Ok(Scenario {
         id: typed(name, v["id"].take())?,
         steps,
+        secrets,
     })
 }
 
 struct Parser<'a> {
     vars: BTreeMap<String, Value>,
+    secret: BTreeSet<String>,
     w: &'a World,
     ids: BTreeSet<CommandId>,
     faults: BTreeSet<String>,
@@ -317,7 +385,7 @@ impl Parser<'_> {
                 Some(block) => Primitive::Parallel(self.parallel(&format!("{p}.parallel"), block)?),
                 None => {
                     let mut body = Value::Object(map);
-                    resolve(&mut body, &self.vars, &p)?;
+                    resolve(&mut body, &self.vars, &self.secret, &p)?;
                     let primitive: Primitive = typed(&p, body)?;
                     self.check(&p, &primitive, in_branch)?;
                     primitive
@@ -584,14 +652,15 @@ fn selector_text(s: &str) -> bool {
 }
 /// Text a scenario may type. The alphabet stays safe in the device shell that
 /// `adb shell input text` runs through.
-/// `\n` types Return; Android sends each line on its own, so no line may
-/// start with a dash either.
+/// Printable ASCII and `\n`, which types Return. The Android driver quotes
+/// each line for the device shell. Android sends lines on their own, so no
+/// line may start with a dash, which `input` or `idb` would read as an
+/// option. `input text` reads `%s` as a space, so that pair is refused.
 pub fn ui_text(s: &str) -> bool {
-    // A leading dash would read as an option to `input` or `idb`.
     (1..=128).contains(&s.len())
         && !s.split('\n').any(|line| line.starts_with('-'))
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b" _.,@-\n".contains(&c))
+        && !s.contains("%s")
+        && s.bytes().all(|c| c == b'\n' || (b' '..=b'~').contains(&c))
 }
 fn scalar(v: &Value) -> bool {
     v.is_i64() || v.is_boolean() || v.as_str().is_some_and(|s| s.len() <= 128)
@@ -602,12 +671,92 @@ fn valid_filter(f: &Filter) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
     #[test]
-    fn ui_text_allows_newlines_but_no_dash_at_any_line_start() {
-        for ok in ["Ada", "first line\nsecond line", "a\n\nb", "a-b\nc-d"] {
+    fn secret_variables_take_their_environment_value() {
+        let env = |k: &str| match k {
+            "PW" => Some("hunter22".to_owned()),
+            "TOKEN" => Some("tok-1234567".to_owned()),
+            "SHORT" => Some("abc".to_owned()),
+            _ => None,
+        };
+        let mut vars: BTreeMap<String, serde_json::Value> = [
+            ("pw".to_owned(), json!({"secret_env": "PW"})),
+            ("token".to_owned(), json!({"secret_env": "TOKEN"})),
+            ("again".to_owned(), json!({"secret_env": "PW"})),
+            ("plain".to_owned(), json!("Ada")),
+        ]
+        .into();
+        let found = super::secrets("s", &mut vars, env).unwrap();
+        // Longest first, so a secret inside another is masked after it.
+        assert_eq!(found, ["tok-1234567", "hunter22"]);
+        assert_eq!(vars["pw"], "hunter22");
+        assert_eq!(vars["again"], "hunter22");
+        assert_eq!(vars["plain"], "Ada");
+
+        let mut missing = [("pw".to_owned(), json!({"secret_env": "NOPE"}))].into();
+        let err = super::secrets("s", &mut missing, env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOPE is not set"), "{err}");
+        let mut short = [("pw".to_owned(), json!({"secret_env": "SHORT"}))].into();
+        let err = super::secrets("s", &mut short, env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("shorter than 4"), "{err}");
+        let env = |_: &str| Some("hunter22\n".to_owned());
+        let mut newline = [("pw".to_owned(), json!({"secret_env": "PW"}))].into();
+        let err = super::secrets("s", &mut newline, env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("control character"), "{err}");
+    }
+
+    #[test]
+    fn a_secret_starting_with_a_dollar_is_a_value_not_a_reference() {
+        let vars: BTreeMap<String, serde_json::Value> = [
+            ("pw".to_owned(), json!("$plain")),
+            ("plain".to_owned(), json!("Ada")),
+            ("alias".to_owned(), json!("$pw")),
+        ]
+        .into();
+        let secret = ["pw".to_owned()].into();
+        for start in ["$pw", "$alias"] {
+            let mut v = json!(start);
+            super::resolve(&mut v, &vars, &secret, "s").unwrap();
+            assert_eq!(v, "$plain", "{start}");
+        }
+        // A plain variable is still followed.
+        let mut v = json!("$pw");
+        super::resolve(&mut v, &vars, &Default::default(), "s").unwrap();
+        assert_eq!(v, "Ada");
+    }
+
+    #[test]
+    fn ui_text_allows_printable_ascii_and_newlines_but_no_dash_at_any_line_start() {
+        let symbols = r#"Pa$$w0rd!#&'"\`;|<>(){}[]*?~^=+%"#;
+        for ok in [
+            "Ada",
+            "first line\nsecond line",
+            "a\n\nb",
+            "a-b\nc-d",
+            symbols,
+        ] {
             assert!(super::ui_text(ok), "{ok:?}");
         }
-        for bad in ["-a", "a\n-b", "a\tb", "a\rb", "a;b", "", &"a".repeat(129)] {
+        for bad in [
+            "-a",
+            "a\n-b",
+            "a\tb",
+            "a\rb",
+            "a%sb",
+            "café",
+            "a\u{7f}",
+            "",
+            &"a".repeat(129),
+        ] {
             assert!(!super::ui_text(bad), "{bad:?}");
         }
     }

@@ -67,12 +67,13 @@ impl Runner {
         let world_id = world.metadata.id.clone();
         // A sole actor names every event, as in single-actor runs.
         let actor = (world.actors.keys().next()).filter(|_| world.actors.len() == 1);
-        let journal = Journal::new(
+        let mut journal = Journal::new(
             &dir.join("events.sqlite"),
             run_id.clone(),
             world_id.clone(),
             actor.cloned(),
         )?;
+        journal.secrets = crate::redact::Secrets::new(scenario.secrets.clone());
         let mut adapters: BTreeMap<_, _> = registry
             .devices
             .iter()
@@ -253,6 +254,7 @@ impl Runner {
         if let Err(e) = (self.journal).append(Cause::default(), "run.finished", "engine", summary) {
             self.error(e)
         }
+        self.redact_report();
         let dir = &self.report.directory;
         self.journal.export(&dir.join("events.jsonl"))?;
         for name in ["events.sqlite", "events.jsonl"] {
@@ -322,10 +324,33 @@ impl Runner {
             }
         }
     }
+    /// Text artifacts are written with secrets masked; a screenshot as taken.
     fn write_device_artifact(&mut self, name: String, bytes: &[u8]) -> std::io::Result<()> {
+        let masked;
+        let bytes = if name.ends_with(".png") {
+            bytes
+        } else {
+            masked = self.journal.secrets.bytes(bytes);
+            &masked
+        };
         fs::write(self.report.directory.join(&name), bytes)?;
         self.report.artifacts.insert(name, sha256(bytes));
         Ok(())
+    }
+    /// Masks secrets in the report before it is written or returned.
+    fn redact_report(&mut self) {
+        let (secrets, r) = (&self.journal.secrets, &mut self.report);
+        for rows in [
+            &mut r.steps,
+            &mut r.assertions,
+            &mut r.faults,
+            &mut r.cleanup,
+        ] {
+            rows.iter_mut().for_each(|row| secrets.value(row));
+        }
+        r.observations.values_mut().for_each(|v| secrets.value(v));
+        secrets.value(&mut r.manifest);
+        r.errors = r.errors.iter().map(|e| secrets.text(e)).collect();
     }
     fn error(&mut self, e: impl ToString) {
         self.report.status = Status::Error;
@@ -349,8 +374,9 @@ impl Runner {
             for raw in &snap.raw {
                 printed += 1;
                 let name = format!("receipt-{printed}.bin");
-                fs::write(self.report.directory.join(&name), raw)?;
-                self.report.artifacts.insert(name, sha256(raw));
+                let raw = self.journal.secrets.bytes(raw);
+                fs::write(self.report.directory.join(&name), &raw)?;
+                self.report.artifacts.insert(name, sha256(&raw));
             }
             self.report.observations.insert(key.clone(), snap.view);
         }
@@ -417,6 +443,15 @@ impl Runner {
         a: &Assertion,
         ui: Option<Vec<Value>>,
     ) -> Result<Status> {
+        // Journal rows are stored masked, so compare them with masked values.
+        let journal = ui.is_none() && !a.source.starts_with("resource:");
+        let (mut filter, mut expected) = (a.filter.clone(), a.expected.clone());
+        let mut field = a.field.clone().unwrap_or_default();
+        if journal {
+            filter = self.journal.secrets.filter(&filter);
+            self.journal.secrets.value(&mut expected);
+            field = self.journal.secrets.text(&field);
+        }
         let mut rows = if let Some(rows) = ui {
             rows
         } else if let Some(key) = a.source.strip_prefix("resource:") {
@@ -435,8 +470,8 @@ impl Runner {
         } else {
             self.journal.rows(0)?
         };
-        rows.retain(|r| journal::matches(r, &a.filter));
-        let field = a.field.as_deref().unwrap_or_default();
+        rows.retain(|r| journal::matches(r, &filter));
+        let field = field.as_str();
         let actual = match a.operator {
             Operator::CountEquals => Some(json!(rows.len())),
             Operator::Equals if rows.len() == 1 => journal::field(&rows[0], field)
@@ -452,7 +487,7 @@ impl Runner {
         };
         let status = match &actual {
             None => Status::Inconclusive,
-            Some(v) if v == &a.expected => Status::Pass,
+            Some(v) if v == &expected => Status::Pass,
             _ => Status::Fail,
         };
         let rec = json!({"id":id,"assertion":a,"actual":actual,"matches":rows.len(),"status":status,"provenance":a.source});

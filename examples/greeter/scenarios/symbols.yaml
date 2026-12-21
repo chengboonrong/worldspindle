@@ -1,0 +1,12 @@
+sws_version: "0.1.0"
+id: symbols
+variables:
+  # Shell and YAML specials, typed literally. `''` is one quote in YAML.
+  password: 'P@ss w0rd!#&''"`;|<>(){}[]*?~^=+%$HOME\'
+steps:
+  - id: launch
+    action: {actor: phone, operation: launch_app, timeout_ms: 60000}
+  - id: type_password
+    action: {actor: phone, operation: type_text, selector: {id: name}, text: $password, timeout_ms: 30000}
+  - id: password_shown
+    assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: $password}

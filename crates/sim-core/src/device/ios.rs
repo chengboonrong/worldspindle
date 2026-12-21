@@ -18,10 +18,28 @@ const MIB: u64 = 1024 * 1024;
 /// A US keyboard and English locale, so typed text does not depend on the
 /// host's input sources.
 const PREFS: &[&[&str]] = &[
-    &["AppleLanguages", "-array", "en"],
-    &["AppleLocale", "-string", "en_US"],
-    &["AppleKeyboards", "-array", "en_US@sw=QWERTY;hw=Automatic"],
-    &["AppleKeyboardsExpanded", "-int", "1"],
+    &["NSGlobalDomain", "AppleLanguages", "-array", "en"],
+    &["NSGlobalDomain", "AppleLocale", "-string", "en_US"],
+    &[
+        "NSGlobalDomain",
+        "AppleKeyboards",
+        "-array",
+        "en_US@sw=QWERTY;hw=Automatic",
+    ],
+    &["NSGlobalDomain", "AppleKeyboardsExpanded", "-int", "1"],
+    // Typed text is typed as written: no curly quotes or long dashes.
+    &[
+        "com.apple.keyboard.preferences",
+        "SmartQuotesEnabled",
+        "-bool",
+        "NO",
+    ],
+    &[
+        "com.apple.keyboard.preferences",
+        "SmartDashesEnabled",
+        "-bool",
+        "NO",
+    ],
 ];
 
 pub(crate) struct App {
@@ -98,7 +116,7 @@ impl App {
         // Preferences written before the first boot are overwritten by it, and
         // the first process spawned in a fresh device can be slow on CI hosts.
         for pref in PREFS {
-            let mut args = vec!["spawn", &self.udid, "defaults", "write", "NSGlobalDomain"];
+            let mut args = vec!["spawn", &self.udid, "defaults", "write"];
             args.extend_from_slice(pref);
             simctl(&args, boot, cancel.clone())
                 .await

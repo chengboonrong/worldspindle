@@ -6,6 +6,7 @@ mod journal;
 pub mod lab;
 mod process;
 mod protocol;
+mod redact;
 mod runner;
 pub use runner::run;
 use serde::Serialize;

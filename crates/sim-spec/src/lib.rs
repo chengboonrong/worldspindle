@@ -153,6 +153,9 @@ impl Resource {
 pub struct Scenario {
     pub id: String,
     pub steps: Vec<Step>,
+    /// Values of `{secret_env: NAME}` variables, longest first. The runner
+    /// masks them in everything it writes.
+    pub secrets: Vec<String>,
 }
 #[derive(Debug)]
 pub struct Step {
