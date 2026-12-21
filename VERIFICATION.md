@@ -325,3 +325,26 @@ Live, macOS with Simee (`ws_simee_golden`) and an iOS simulator, alternating `ma
 `android_greeter_end_to_end` on the branch passed. The live runs were measured before the rebase onto `main` with #13 and #14; the boot code did not change in the rebase. Load rose to between 300 and 530 during every run, so the timings are noisy and show no reliable boot speedup on this host. Earlier runs, while other sessions' simulators and builds kept the load above 300, failed on both `main` and this branch.
 
 Limits: a failed boot does not cancel the other boots of the run. An SDK emulator and a Simee clone booting together can still race for a port, because Simee picks its own.
+
+# MVP · Acceptance run on `main` · 21 December 2026
+
+The first MVP is end-to-end scenarios on the user's own app builds, on an Android emulator and an iOS simulator. This run checked it on `main` at `b545b75` (after #10, #13, #14 and #15), on macOS with an iOS 27.0 simulator and Android API 36.1 through Simee (`ws_simee_golden`). Each step started at a host load under 20 with no other emulator running.
+
+The real app is the owner's private Flutter shop app (debug builds) against its local Supabase stack, as in the earlier trial; its scenarios stay outside this repo. Both builds were checked to point only at the local stack (`127.0.0.1:54321` on iOS, `10.0.2.2:54321` on Android).
+
+| Check | iOS | Android (Simee) |
+| --- | --- | --- |
+| Shop `sign_in` | PASS, 99 s | PASS, 60 s |
+| Shop `sign_in_wrong_code_negative` | As expected: `rejected` PASS, then `profile_shown` TIMEOUT (exit 2), 75 s | As expected on the rerun, 59 s |
+| Shop `order_ios` / `order_android` | PASS, 128 s | PASS twice on the rerun, 138 s each; first run TIMEOUT |
+| `ios_greeter_end_to_end` / `android_greeter_end_to_end` | PASS, 424 s | PASS, 263 s |
+| `both_platforms_in_one_world` | PASS twice on the rerun; first run TIMEOUT at `a_wait` | |
+
+Each order run added one order to the local database. No simulator or emulator clone was left behind.
+
+The failures in the first pass, and what they were:
+- Android `sign_in_wrong_code_negative` stopped at `type_code`: the app showed its "couldn't send the code" message. The local auth server's log shows `429` for a code request 55 s after the previous one; it allows one request per phone number per 60 s. Runs that sign in must be at least 60 s apart.
+- Android `order_android` stopped at `name_design`: the `Save and order` tap reported `ok` and the screenshot shows the settled design screen, but the app did not open its next screen. Not reproduced in two reruns. Worldspindle cannot tell a tap the app ignored from one it handled; a step that waits for the next screen catches it, as here.
+- `both_platforms_in_one_world` timed out on the Android `a_wait` once and passed twice on the rerun.
+
+Not covered: physical devices, Godot or other games without accessibility elements, and hosts other than macOS on Apple Silicon.
