@@ -3,7 +3,11 @@
 //! before succeeding and failing respectively, unless cancelled.
 //! `fake-noboot` fails to boot, `fake-twin` shows
 //! two `greet` buttons, `fake-twin-field` two `name` fields, `fake-list` adds 30 scrollable rows,
+//! `fake-keyboard` covers a scrollable city field, `fake-pinned` keeps it in place,
+//! `fake-overshoot` scrolls it three times as far as each swipe,
 //! `fake-lag` shows half of the typed name in the next two reads,
+//! `fake-deaf` ignores the first tap on `greet` after launch,
+//! `fake-dead` ignores every tap on `greet`,
 //! `fake-slide` moves `greet` into place over the first three reads after launch,
 //! `fake-offscreen` shows it with an empty frame in those reads instead,
 //! `fake-noscreen` never reports a screen frame once launched,
@@ -31,29 +35,48 @@ pub(crate) struct Fake {
     cancel: watch::Receiver<bool>,
     state: RefCell<State>,
 }
+enum Field {
+    Name,
+    City,
+}
 #[derive(Default)]
 struct State {
     launched: bool,
-    focused: bool,
-    /// Character index in `name`. A tap puts it at the start, the worst case
+    focused: Option<Field>,
+    /// Character index in the focused field. A tap puts it at the start, the worst case
     /// for clearing.
     cursor: usize,
     /// `fake-lag`: what the next reads show instead of `name`, and how many.
     stale: Option<(String, u8)>,
     /// `fake-slide`: reads left before `greet` stops moving.
     slide: u8,
+    ignored_greet: bool,
     name: String,
+    city: String,
     greeting: String,
     offset: i64,
     log: Vec<String>,
 }
+
+impl State {
+    fn focused_text(&mut self) -> Option<&mut String> {
+        match self.focused {
+            Some(Field::Name) => Some(&mut self.name),
+            Some(Field::City) => Some(&mut self.city),
+            None => None,
+        }
+    }
+}
+
+const CITY_Y: i64 = 160;
+const KEYBOARD_Y: i64 = 120;
 
 fn element(id: &str, text: &str, y: f64) -> Element {
     Element {
         id: Some(id.into()),
         text: (!text.is_empty()).then(|| text.into()),
         label: None,
-        editable: id == "name",
+        editable: matches!(id, "name" | "city"),
         enabled: true,
         frame: Frame {
             x: 0.0,
@@ -144,6 +167,12 @@ impl Fake {
         s.log.push("launch".into());
         Ok(())
     }
+    fn has_city(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "fake-keyboard" | "fake-pinned" | "fake-overshoot"
+        )
+    }
     pub fn snapshot(&self) -> Snapshot {
         let screen = Frame {
             x: 0.0,
@@ -162,7 +191,7 @@ impl Fake {
         if !s.launched {
             return Snapshot {
                 screen: Some(screen),
-                elements: vec![],
+                ..Snapshot::default()
             };
         }
         let mut greet = element("greet", "Greet", 20.0);
@@ -198,9 +227,20 @@ impl Fake {
                 out.push(row);
             }
         }
+        // As on iOS, the tree drops what the keyboard hides.
+        let city_y = CITY_Y - s.offset;
+        if self.has_city() && (s.focused.is_none() || city_y + 5 < KEYBOARD_Y) {
+            out.push(element("city", &s.city, city_y as f64));
+        }
         Snapshot {
             screen: (self.kind != "fake-noscreen").then_some(screen),
+            keyboard: (self.has_city() && s.focused.is_some()).then_some(Frame {
+                y: KEYBOARD_Y as f64,
+                height: screen.height - KEYBOARD_Y as f64,
+                ..screen
+            }),
             elements: out,
+            ..Snapshot::default()
         }
     }
     pub fn swipe(&self, (x1, y1): (i64, i64), (x2, y2): (i64, i64)) -> Result<()> {
@@ -208,6 +248,13 @@ impl Fake {
         if self.kind == "fake-list" {
             let mut s = self.state.borrow_mut();
             s.offset = (s.offset + y1 - y2).clamp(0, 100 + 30 * 20 - 200);
+        } else if self.kind == "fake-keyboard" && y1 < KEYBOARD_Y && y2 < KEYBOARD_Y {
+            let mut s = self.state.borrow_mut();
+            s.offset = (s.offset + y1 - y2).clamp(0, CITY_Y);
+        } else if self.kind == "fake-overshoot" && y1 < KEYBOARD_Y && y2 < KEYBOARD_Y {
+            // Momentum carries the content three times as far as the finger.
+            let mut s = self.state.borrow_mut();
+            s.offset = (s.offset + 3 * (y1 - y2)).clamp(0, CITY_Y + 100);
         }
         Ok(())
     }
@@ -216,20 +263,32 @@ impl Fake {
         let mut s = self.state.borrow_mut();
         match y {
             5 => {
-                s.focused = true;
+                s.focused = Some(Field::Name);
                 s.cursor = 0;
             }
+            // A tap off the top of the screen reaches nothing.
+            _ if self.has_city()
+                && y >= 0
+                && y == CITY_Y + 5 - s.offset
+                && (s.focused.is_none() || y < KEYBOARD_Y) =>
+            {
+                s.focused = Some(Field::City);
+                s.cursor = 0;
+            }
+            25 if self.kind == "fake-dead" || (self.kind == "fake-deaf" && !s.ignored_greet) => {
+                s.ignored_greet = true;
+            }
             25 => s.greeting = format!("Hello, {}", s.name),
-            _ => s.focused = false,
+            _ => s.focused = None,
         }
         Ok(())
     }
     pub fn type_text(&self, text: &str) -> Result<()> {
         self.log(format!("type {text}"));
         let mut s = self.state.borrow_mut();
-        if s.focused {
-            let at = byte(&s.name, s.cursor);
-            s.name.insert_str(at, text);
+        let cursor = s.cursor;
+        if let Some(field) = s.focused_text() {
+            field.insert_str(byte(field, cursor), text);
             s.cursor += text.chars().count();
             if self.kind == "fake-lag" {
                 let half = s.name.chars().count() / 2;
@@ -260,13 +319,11 @@ impl Fake {
     pub fn clear_text(&self, n: usize) -> Result<()> {
         self.log(format!("clear {n}"));
         let mut s = self.state.borrow_mut();
-        if s.focused {
-            let start = s.cursor.saturating_sub(n);
-            let (from, to) = (
-                byte(&s.name, start),
-                byte(&s.name, s.cursor.saturating_add(n)),
-            );
-            s.name.replace_range(from..to, "");
+        let cursor = s.cursor;
+        if let Some(field) = s.focused_text() {
+            let start = cursor.saturating_sub(n);
+            let (from, to) = (byte(field, start), byte(field, cursor.saturating_add(n)));
+            field.replace_range(from..to, "");
             s.cursor = start;
         }
         Ok(())

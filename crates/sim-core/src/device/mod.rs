@@ -39,6 +39,10 @@ pub(crate) enum DeviceError {
     Ambiguous(usize),
     #[error("reached the end of the content without a visible match")]
     NotFound,
+    #[error("the element is under the on-screen keyboard, or not above it")]
+    Covered,
+    #[error("the tap changed nothing on screen")]
+    Unchanged,
     #[error("cancelled")]
     Cancelled,
     /// A boot failed and so did the cleanup of what it had created.
@@ -79,9 +83,26 @@ impl DeviceError {
 
 /// A dump can lack the screen frame mid-transition, which only matters to
 /// gestures that use the screen.
+#[derive(Default)]
 pub(crate) struct Snapshot {
     pub screen: Option<Frame>,
+    /// UIAutomator omits the IME window, so this is always None on Android.
+    pub keyboard: Option<Frame>,
+    /// Indices of the keyboard's own tap targets in `elements`.
+    keyboard_keys: Vec<usize>,
     pub elements: Vec<Element>,
+}
+
+impl Snapshot {
+    pub fn covering_keyboard(&self, element: &Element) -> Option<Frame> {
+        self.keyboard.filter(|k| {
+            k.contains_center(element.frame)
+                && !self
+                    .keyboard_keys
+                    .iter()
+                    .any(|&i| self.elements[i] == *element)
+        })
+    }
 }
 
 /// One accessibility node, normalized across platforms. `text` is the visible
@@ -107,7 +128,7 @@ pub(crate) struct Frame {
     pub height: f64,
 }
 impl Frame {
-    fn center(self) -> (f64, f64) {
+    pub fn center(self) -> (f64, f64) {
         (self.x + self.width / 2.0, self.y + self.height / 2.0)
     }
     /// Flutter reports an element outside its scroll view with an empty frame

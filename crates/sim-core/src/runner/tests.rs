@@ -1096,6 +1096,119 @@ async fn scroll_deadline_includes_settling() {
 }
 
 #[tokio::test]
+async fn typing_scrolls_a_covered_field_above_the_keyboard() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: name, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada}}
+  - {id: city, action: {actor: phone, operation: type_text, selector: {id: city}, text: Paris}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: city}, field: text, operator: equals, expected: Paris}}
+  - {id: kept, assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: Ada}}
+"#;
+    let (_dir, p) = app_world("fake-keyboard", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    // The keyboard hides the field from the tree, so the swipe is the
+    // keyboard's height, which brings the centre to 85.
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!([
+            "launch",
+            "tap 50 5",
+            "type Ada",
+            "swipe 50 108 50 28",
+            "tap 50 85",
+            "type Paris"
+        ])
+    );
+}
+
+#[tokio::test]
+async fn an_overshot_field_is_brought_back_on_screen_before_the_tap() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: name, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada}}
+  - {id: city, action: {actor: phone, operation: type_text, selector: {id: city}, text: Paris, timeout_ms: 10000}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: city}, field: text, operator: equals, expected: Paris}}
+  - {id: kept, assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: Ada}}
+"#;
+    let (_dir, p) = app_world("fake-overshoot", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    let log = rep.cleanup[0]["device"]["log"].as_array().unwrap();
+    // Up past the top, then back down into view.
+    let swipes: Vec<_> = log
+        .iter()
+        .filter(|l| l.as_str().unwrap().starts_with("swipe"))
+        .collect();
+    assert_eq!(swipes.len(), 2, "{log:?}");
+    let tap = log
+        .iter()
+        .rev()
+        .find(|l| l.as_str().unwrap().starts_with("tap"))
+        .unwrap();
+    let y: i64 = tap
+        .as_str()
+        .unwrap()
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((0..120).contains(&y), "{log:?}");
+}
+
+#[tokio::test]
+async fn a_pinned_field_errors_after_three_swipes_without_tapping() {
+    for action in ["tap", "clear_text", "type_text, text: Paris"] {
+        let steps = format!(
+            r#"
+  - {{id: launch, action: {{actor: phone, operation: launch_app}}}}
+  - {{id: focus, action: {{actor: phone, operation: tap, selector: {{id: name}}}}}}
+  - {{id: city, action: {{actor: phone, operation: {action}, selector: {{id: city}}, timeout_ms: 10000}}}}
+"#
+        );
+        let (_dir, p) = app_world("fake-pinned", &steps);
+        let (_tmp, _tx, r) = setup(&p);
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.status, Status::Error);
+        assert_eq!(step(&rep, "city")["outcome"], "error");
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e == "phone: the element is under the on-screen keyboard, or not above it"),
+            "{:?}",
+            rep.errors
+        );
+        // The keyboard hides the field, so each swipe is the keyboard's height.
+        let up = "swipe 50 108 50 28";
+        assert_eq!(
+            rep.cleanup[0]["device"]["log"],
+            json!(["launch", "tap 50 5", up, up, up])
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_field_above_the_open_keyboard_needs_no_swipe() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: focus, action: {actor: phone, operation: tap, selector: {id: name}}}
+  - {id: type, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: Ada}}
+"#;
+    let (_dir, p) = app_world("fake-keyboard", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 5", "tap 50 5", "type Ada"])
+    );
+}
+
+#[tokio::test]
 async fn clear_text_empties_the_field_wherever_the_cursor_is() {
     // The fake puts the cursor at the start on every tap, so backspaces alone
     // would leave "Ada" in place.
@@ -1557,6 +1670,90 @@ async fn expected_ambiguity_passes_without_errors() {
     let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
     assert_eq!(rep.status, Status::Pass);
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+}
+
+async fn tap_greet(kind: &str, options: &str) -> (Report, Option<Value>) {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: press, action: {actor: phone, operation: tap, selector: {id: greet}OPTIONS}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: greeting, text: "Hello, "}, operator: count_equals, expected: COUNT}}
+"#
+    .replace("OPTIONS", options)
+    .replace("COUNT", if kind == "fake-dead" { "0" } else { "1" });
+    let (_dir, p) = app_world(kind, &steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    let completed = events(&rep)
+        .into_iter()
+        .find(|e| e["type"] == "action.completed" && e["causation_id"] == "press")
+        .map(|mut e| e["payload"].take());
+    (rep, completed)
+}
+
+#[tokio::test]
+async fn tap_expect_change_stops_at_the_first_change() {
+    let (rep, completed) = tap_greet("fake", ", expect_change: true, timeout_ms: 8000").await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25"])
+    );
+    assert!(completed.unwrap().get("retapped").is_none());
+}
+
+#[tokio::test]
+async fn tap_expect_change_retries_once_at_the_same_center() {
+    let (rep, completed) = tap_greet("fake-deaf", ", expect_change: true, timeout_ms: 8000").await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25", "tap 50 25"])
+    );
+    assert_eq!(completed.unwrap()["retapped"], true);
+}
+
+#[tokio::test]
+async fn tap_expect_change_reports_an_ignored_retry() {
+    let (rep, completed) = tap_greet("fake-dead", ", expect_change: true, timeout_ms: 8000").await;
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(rep.steps[1]["outcome"], "error");
+    assert!(
+        rep.errors
+            .iter()
+            .any(|e| e.contains("the tap changed nothing on screen"))
+    );
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25", "tap 50 25"])
+    );
+    assert_eq!(completed.unwrap()["retapped"], true);
+}
+
+#[tokio::test]
+async fn tap_expect_change_can_expect_an_error() {
+    let (rep, _) = tap_greet(
+        "fake-dead",
+        ", expect_change: true, timeout_ms: 8000, expect_outcome: error",
+    )
+    .await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(rep.steps[1]["outcome"], "error");
+    assert!(rep.errors.is_empty());
+}
+
+#[tokio::test]
+async fn tap_without_expect_change_accepts_an_ignored_tap() {
+    let (rep, completed) = tap_greet("fake-dead", "").await;
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(rep.steps[1]["outcome"], "ok");
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25"])
+    );
+    assert_eq!(
+        completed.unwrap(),
+        json!({"operation":"tap","outcome":"ok","expected":"ok"})
+    );
 }
 
 #[tokio::test]

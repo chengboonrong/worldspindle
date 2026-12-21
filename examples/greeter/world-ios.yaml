@@ -24,3 +24,5 @@ scenarios:
   - scenarios/clear.yaml
   - scenarios/permission_preset.yaml
   - scenarios/permission_dialog_ios.yaml
+  - scenarios/multiline_ios.yaml
+  - scenarios/keyboard_ios.yaml

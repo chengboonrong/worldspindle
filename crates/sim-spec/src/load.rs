@@ -452,6 +452,15 @@ impl Parser<'_> {
                     }),
                     "permissions are for launch_app, and iOS cannot set camera or notifications",
                 )?;
+                check(
+                    !a.expect_change || a.operation == Operation::Tap,
+                    "expect_change is only for tap",
+                )?;
+                // Two 2 s change windows plus the reads around them.
+                check(
+                    !a.expect_change || a.timeout_ms >= 5000,
+                    "expect_change needs timeout_ms of at least 5000",
+                )?;
                 if a.operation.is_ui() {
                     check(a.args.is_none(), "UI operations do not take args")?;
                     if matches!(a.operation, Operation::Swipe | Operation::ScrollTo) {
@@ -575,16 +584,31 @@ fn selector_text(s: &str) -> bool {
 }
 /// Text a scenario may type. The alphabet stays safe in the device shell that
 /// `adb shell input text` runs through.
+/// `\n` types Return; Android sends each line on its own, so no line may
+/// start with a dash either.
 pub fn ui_text(s: &str) -> bool {
     // A leading dash would read as an option to `input` or `idb`.
     (1..=128).contains(&s.len())
-        && !s.starts_with('-')
+        && !s.split('\n').any(|line| line.starts_with('-'))
         && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b" _.,@-".contains(&c))
+            .all(|c| c.is_ascii_alphanumeric() || b" _.,@-\n".contains(&c))
 }
 fn scalar(v: &Value) -> bool {
     v.is_i64() || v.is_boolean() || v.as_str().is_some_and(|s| s.len() <= 128)
 }
 fn valid_filter(f: &Filter) -> bool {
     f.len() <= 16 && f.iter().all(|(k, v)| token(k) && scalar(v))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ui_text_allows_newlines_but_no_dash_at_any_line_start() {
+        for ok in ["Ada", "first line\nsecond line", "a\n\nb", "a-b\nc-d"] {
+            assert!(super::ui_text(ok), "{ok:?}");
+        }
+        for bad in ["-a", "a\n-b", "a\tb", "a\rb", "a;b", "", &"a".repeat(129)] {
+            assert!(!super::ui_text(bad), "{bad:?}");
+        }
+    }
 }

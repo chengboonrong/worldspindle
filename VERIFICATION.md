@@ -357,3 +357,14 @@ A boot that fails now cancels its sibling boots, and SDK emulators (console port
 - Runner tests on the fake device cover: siblings cancelled after a failure, with `cancelled after <actor> failed to boot` in the journal; a run cancel; all boots succeeding; a leak that triggers the cancel; and a sibling that leaks while being cancelled. The last one failed before its fix (the run blamed the sibling).
 - Live on macOS, Simee 0.5.1: a throwaway clone booted with `SIMEE_EMU_PORTS=5618-5680` came up as `emulator-5618`. `android_greeter_end_to_end` PASS (256 s) and `both_platforms_in_one_world` PASS (114 s), both on `emulator-5618`.
 - Not covered live: a world mixing an SDK actor with a Simee actor (the SDK emulator cannot boot on this host), and a real device boot failing while a sibling boots.
+
+# MVP · Ignored taps, the iOS keyboard, multi-line text and load-scaled live timeouts · 22 December 2026
+
+Three slices, implemented in parallel by Codex (`gpt-6.3-astra`) at the owner's request; Claude probed the iOS keyboard live, merged, fixed the review findings and verified.
+
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`: clean. `cargo test --workspace --locked`: 178 passed, 0 failed, 4 ignored.
+- Live probe (iOS 27.0, idb `describe-all`): with the keyboard open, keys carry the `KeyboardKey` trait and suggestions `AutoCorrectCandidate`; the keyboard's top was y=546 of 874. A live run then showed that iOS also drops the elements the keyboard hides from the tree, so the first version, which looked for a covered element, timed out at `type_city`. The runner now also scrolls for a target that stays missing while the keyboard is up, and the fake device hides covered elements the same way.
+- `ios_greeter_end_to_end`: PASS (711 s, timeout factor 2.4 at load 24 on 10 CPUs). It ran all eight scenarios, including `greet` with `expect_change`, `multiline_ios` (the notes field reads `first line\nsecond line`) and `keyboard_ios` (`type_city` 11.2 s; city `Paris`, `From Paris`, name still `Ada`). An earlier run had read `first line\nsecond li` straight after typing; `type_text` now ends once the field reads the same twice.
+- `android_greeter_end_to_end`: PASS (282 s) and `both_platforms_in_one_world`: PASS (134 s) on the same branch before the last keyboard change, which touches only the iOS path. Load was 22 to 500 during those runs, with timeout factors of 2.2 to 4.
+- Unit tests cover a tap the app ignores once (retapped) or always (outcome `error`), the loader rules for `expect_change`, a field under the keyboard, a pinned one (error after three swipes), an overshooting scroll (fails without its fix), newline typing on Android (`input keyevent 66` between lines), and the load parsing and scaling.
+- Not covered: an app that ignores a tap on a real device (only the fake), the keyboard on Android (its UI dump has no IME window), and iPad or landscape keyboards.

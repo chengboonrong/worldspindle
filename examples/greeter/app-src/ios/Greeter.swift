@@ -13,6 +13,8 @@ struct GreeterApp: App {
 struct ContentView: View {
     @State private var name = ""
     @State private var greeting = ""
+    @State private var notes = ""
+    @State private var city = ""
     @StateObject private var locator = Locator()
 
     var body: some View {
@@ -32,9 +34,24 @@ struct ContentView: View {
                     .accessibilityIdentifier("locate")
                 Text(locator.status)
                     .accessibilityIdentifier("location")
+                TextEditor(text: $notes)
+                    .frame(height: 88)
+                    .border(Color.secondary)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("notes")
                 ForEach(1...40, id: \.self) { i in
                     Text("Row \(i)")
                         .accessibilityIdentifier("row-\(i)")
+                    if i == 8 {
+                        TextField("City", text: $city)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .accessibilityIdentifier("city")
+                        Text(city.isEmpty ? "" : "From \(city)")
+                            .accessibilityIdentifier("from")
+                    }
                 }
             }
             .padding(32)
