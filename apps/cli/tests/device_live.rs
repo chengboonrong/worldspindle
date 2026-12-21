@@ -8,7 +8,8 @@
 //! - `android_*` needs ANDROID_HOME with build-tools 35.0.0, platform 35 and an
 //!   AVD. `WORLDSPINDLE_AVD` overrides its name (default `worldspindle_phone`).
 //!   Set `WORLDSPINDLE_ANDROID_RUNNER=simee` to clone a Simee golden AVD.
-//! - `WORLDSPINDLE_BOOT_TIMEOUT_MS` raises the boot limit for slow hosts.
+//! - `WORLDSPINDLE_TIMEOUT_SCALE` overrides load-based timeout scaling (>= 1).
+//! - `WORLDSPINDLE_BOOT_TIMEOUT_MS` sets an absolute boot limit.
 //! - `WORLDSPINDLE_RUNS_DIR` keeps run directories there instead of in the
 //!   temporary package, so CI can upload them.
 use serde_json::Value;
@@ -22,17 +23,199 @@ fn example() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/greeter")
 }
 
+fn parse_loadavg(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let values = match text.strip_prefix('{') {
+        Some(rest) => rest.strip_suffix('}')?,
+        None => text,
+    };
+    let load = values.split_whitespace().next()?.parse::<f64>().ok()?;
+    (load.is_finite() && load >= 0.0).then_some(load)
+}
+
+fn host_load() -> Option<f64> {
+    let text = if cfg!(target_os = "macos") {
+        let output = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "vm.loadavg"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok()?
+    } else if cfg!(target_os = "linux") {
+        fs::read_to_string("/proc/loadavg").ok()?
+    } else {
+        return None;
+    };
+    parse_loadavg(&text)
+}
+
+fn scale_from(load: f64, cpus: usize) -> f64 {
+    (load / cpus as f64).clamp(1.0, 4.0)
+}
+
+fn parse_scale(value: &std::ffi::OsStr) -> f64 {
+    value
+        .to_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 1.0)
+        .expect("WORLDSPINDLE_TIMEOUT_SCALE must be a finite number >= 1")
+}
+
+fn timeout_scale() -> f64 {
+    if let Some(value) = env::var_os("WORLDSPINDLE_TIMEOUT_SCALE") {
+        let scale = parse_scale(&value);
+        eprintln!("timeout scale {scale} (env WORLDSPINDLE_TIMEOUT_SCALE)");
+        scale
+    } else if let (Some(load), Ok(cpus)) = (host_load(), std::thread::available_parallelism()) {
+        let scale = scale_from(load, cpus.get());
+        eprintln!("timeout scale {scale} (load {load} on {cpus} CPUs)");
+        scale
+    } else {
+        eprintln!("timeout scale 1 (load or CPU count unavailable)");
+        1.0
+    }
+}
+
+// sim-spec rejects higher values, including a scaled 60 s launch or a 4x boot.
+fn scaled_ms(ms: u64, scale: f64, limit: u64) -> u64 {
+    ((ms as f64 * scale).ceil() as u64).min(limit)
+}
+
+fn boot_timeout(explicit: Option<String>, scale: f64) -> Option<String> {
+    // Both platforms use default_boot() in crates/sim-spec/src/lib.rs.
+    explicit.or_else(|| (scale > 1.0).then(|| scaled_ms(180_000, scale, 600_000).to_string()))
+}
+
+fn timeout_digits(line: &str) -> Option<&str> {
+    let body = line.split_once(" #").map_or(line, |(body, _)| body).trim();
+    if let Some(value) = body.strip_prefix("timeout_ms: ") {
+        return Some(value);
+    }
+    // Greeter writes actions and parallel branch steps as inline maps.
+    if !body.starts_with("action: {") && !body.starts_with("- {id: ") {
+        return None;
+    }
+    let (_, tail) = body.rsplit_once(", timeout_ms: ")?;
+    let tail = tail.strip_suffix('}')?.trim_end_matches('}');
+    if tail.contains(['"', '\'']) {
+        return None;
+    }
+    Some(
+        tail.split_once(", expect_outcome: ")
+            .map_or(tail, |(ms, _)| ms),
+    )
+}
+
+// Steps without an explicit timeout_ms keep the loader's default.
+fn scale_timeouts(text: &str, scale: f64) -> String {
+    if scale == 1.0 {
+        return text.to_owned();
+    }
+    let mut result = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if let Some(digits) = timeout_digits(line)
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(ms) = digits.parse::<u64>()
+        {
+            let range = line.substr_range(digits).unwrap();
+            result.push_str(&line[..range.start]);
+            result.push_str(&scaled_ms(ms, scale, 60_000).to_string());
+            result.push_str(&line[range.end..]);
+        } else {
+            result.push_str(line);
+        }
+    }
+    result
+}
+
+#[test]
+fn parses_host_load() {
+    assert_eq!(parse_loadavg("{ 3.80 3.64 3.59 }\n"), Some(3.8));
+    assert_eq!(parse_loadavg("0.42 0.39 0.40 2/512 123\n"), Some(0.42));
+    for bad in ["", "garbage", "{ }", "{ 1", "-1", "NaN", "inf"] {
+        assert_eq!(parse_loadavg(bad), None);
+    }
+}
+
+#[test]
+fn clamps_only_load_based_scales() {
+    assert_eq!(scale_from(1.0, 4), 1.0);
+    assert_eq!(scale_from(6.0, 4), 1.5);
+    assert_eq!(scale_from(32.0, 4), 4.0);
+    assert_eq!(parse_scale("5.5".as_ref()), 5.5);
+    for bad in ["", "bad", "0.99", "NaN", "inf"] {
+        assert!(std::panic::catch_unwind(|| parse_scale(bad.as_ref())).is_err());
+    }
+}
+
+#[test]
+fn rewrites_only_explicit_integer_timeouts() {
+    let text = "  timeout_ms: 3   # keep 3\r\n\ntimeout_ms: 8";
+    assert_eq!(scale_timeouts(text, 1.0), text);
+    assert_eq!(
+        scale_timeouts(text, 1.5),
+        "  timeout_ms: 5   # keep 3\r\n\ntimeout_ms: 12"
+    );
+    let other = r#"boot_timeout_ms: 20
+  x_timeout_ms: 30
+  text: "timeout_ms: 40"
+  action: {text: "name, timeout_ms: 40"}
+  # timeout_ms: 50
+  timeout_ms: "60"
+  timeout_ms: -70
+  timeout_ms: 80.0
+  timeout_ms: 90ms
+  timeout_ms: 100#bad
+"#;
+    assert_eq!(scale_timeouts(other, 2.0), other);
+}
+
+#[test]
+fn scales_greeter_inline_steps_within_loader_limits() {
+    let cases = [
+        (
+            "clear",
+            "operation: clear_text, selector: {id: name}, timeout_ms: 45000}",
+        ),
+        ("scroll", "timeout_ms: 45000, expect_outcome: error}"),
+        ("greet_both", "text: Grace, timeout_ms: 30000}}"),
+    ];
+    for (scenario, expected) in cases {
+        let text =
+            fs::read_to_string(example().join(format!("scenarios/{scenario}.yaml"))).unwrap();
+        let scaled = scale_timeouts(&text, 1.5);
+        assert!(scaled.contains(expected), "{scenario}");
+        assert!(scaled.contains("operation: launch_app, timeout_ms: 60000}"));
+    }
+}
+
+#[test]
+fn boot_override_takes_precedence_over_scaling() {
+    assert_eq!(boot_timeout(None, 1.0), None);
+    assert_eq!(boot_timeout(None, 1.5).as_deref(), Some("270000"));
+    assert_eq!(boot_timeout(None, 4.0).as_deref(), Some("600000"));
+    assert_eq!(
+        boot_timeout(Some("90000".into()), 2.0).as_deref(),
+        Some("90000")
+    );
+}
+
 /// The example's worlds and scenarios in a fresh directory, with the fixture
 /// app built into its `apps/` folder.
 fn package(app_src: &str, app: &str) -> tempfile::TempDir {
+    let scale = timeout_scale();
+    let boot = boot_timeout(env::var("WORLDSPINDLE_BOOT_TIMEOUT_MS").ok(), scale);
     let tmp = tempfile::tempdir().unwrap();
     let src = example();
     fs::create_dir(tmp.path().join("scenarios")).unwrap();
     for entry in fs::read_dir(src.join("scenarios")).unwrap() {
         let path = entry.unwrap().path();
-        fs::copy(
-            &path,
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(
             tmp.path().join("scenarios").join(path.file_name().unwrap()),
+            scale_timeouts(&text, scale),
         )
         .unwrap();
     }
@@ -47,7 +230,7 @@ fn package(app_src: &str, app: &str) -> tempfile::TempDir {
         if let Ok(avd) = env::var("WORLDSPINDLE_AVD") {
             text = text.replace("avd: worldspindle_phone", &format!("avd: {avd}"));
         }
-        if let Ok(ms) = env::var("WORLDSPINDLE_BOOT_TIMEOUT_MS") {
+        if let Some(ms) = &boot {
             for app in [
                 "package: dev.worldspindle.greeter",
                 "bundle_id: dev.worldspindle.greeter",
