@@ -348,3 +348,12 @@ The failures in the first pass, and what they were:
 - `both_platforms_in_one_world` timed out on the Android `a_wait` once and passed twice on the rerun.
 
 Not covered: physical devices, Godot or other games without accessibility elements, and hosts other than macOS on Apple Silicon.
+
+# MVP · Boot cancel and port split · 22 December 2026
+
+A boot that fails now cancels its sibling boots, and SDK emulators (console ports 5554 to 5616) and Simee clones (`SIMEE_EMU_PORTS=5618-5680`) use separate ranges. Codex (`gpt-6.3-astra`) implemented both slices at the owner's request; Claude merged, reviewed and verified them.
+
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`: clean. `cargo test --workspace --locked`: 156 passed, 0 failed, 4 ignored.
+- Runner tests on the fake device cover: siblings cancelled after a failure, with `cancelled after <actor> failed to boot` in the journal; a run cancel; all boots succeeding; a leak that triggers the cancel; and a sibling that leaks while being cancelled. The last one failed before its fix (the run blamed the sibling).
+- Live on macOS, Simee 0.5.1: a throwaway clone booted with `SIMEE_EMU_PORTS=5618-5680` came up as `emulator-5618`. `android_greeter_end_to_end` PASS (256 s) and `both_platforms_in_one_world` PASS (114 s), both on `emulator-5618`.
+- Not covered live: a world mixing an SDK actor with a Simee actor (the SDK emulator cannot boot on this host), and a real device boot failing while a sibling boots.

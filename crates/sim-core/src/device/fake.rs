@@ -8,8 +8,9 @@
 //! `fake-offscreen` shows it with an empty frame in those reads instead,
 //! `fake-noscreen` never reports a screen frame once launched,
 //! `fake-nolog` fails to read the action log,
-//! `fake-stuck` never finishes shutting down, and
-//! `fake-leak` is cancelled during boot and then fails to clean up.
+//! `fake-stuck` never finishes shutting down,
+//! `fake-leak` is cancelled during boot and then fails to clean up, and
+//! `fake-slow-leak` is `fake-slow` that fails to clean up once cancelled.
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
 use serde_json::{Value, json};
 use sim_spec::{Grant, Permission};
@@ -25,9 +26,9 @@ pub(crate) const PNG: &[u8] = &[
     0x42, 0x60, 0x82,
 ];
 
-#[derive(Default)]
 pub(crate) struct Fake {
     kind: String,
+    cancel: watch::Receiver<bool>,
     state: RefCell<State>,
 }
 #[derive(Default)]
@@ -69,9 +70,9 @@ fn byte(s: &str, i: usize) -> usize {
 }
 
 thread_local! {
-    /// Slow boots in flight on this thread, and the most seen at once. Each
+    /// Slow boots in flight on this thread, peak in flight, and total cancelled. Each
     /// `#[tokio::test]` runs on its own thread, so tests do not share it.
-    pub static SLOW_BOOTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub static SLOW_BOOTS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 impl Fake {
@@ -79,16 +80,24 @@ impl Fake {
         spec: &sim_spec::AndroidApp,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(super::Device, Value)> {
-        if matches!(spec.avd.as_str(), "fake-slow" | "fake-slow-noboot") {
-            SLOW_BOOTS.with(|b| {
-                let (now, peak) = b.get();
-                b.set((now + 1, peak.max(now + 1)));
-            });
+        if matches!(
+            spec.avd.as_str(),
+            "fake-slow" | "fake-slow-noboot" | "fake-slow-leak"
+        ) {
+            let (now, peak, cancelled) = SLOW_BOOTS.get();
+            SLOW_BOOTS.set((now + 1, peak.max(now + 1), cancelled));
             let waited = tokio::select! {
+                biased;
                 Ok(_) = cancel.wait_for(|c| *c) => Err(Error::Cancelled),
                 () = tokio::time::sleep(Duration::from_millis(300)) => Ok(()),
             };
-            SLOW_BOOTS.with(|b| b.set((b.get().0 - 1, b.get().1)));
+            let (now, peak, cancelled) = SLOW_BOOTS.get();
+            SLOW_BOOTS.set((now - 1, peak, cancelled + usize::from(waited.is_err())));
+            if spec.avd == "fake-slow-leak" && waited.is_err() {
+                return Err(
+                    Error::Cancelled.after_cleanup(Err(Error::Tool("delete", "busy".into())))
+                );
+            }
             waited?;
         }
         if matches!(spec.avd.as_str(), "fake-noboot" | "fake-slow-noboot") {
@@ -99,7 +108,8 @@ impl Fake {
         }
         let fake = Self {
             kind: spec.avd.clone(),
-            ..Default::default()
+            cancel,
+            state: RefCell::default(),
         };
         Ok((super::Device::Fake(fake), json!({"platform":"fake"})))
     }
@@ -229,6 +239,9 @@ impl Fake {
         Ok(())
     }
     pub fn logs(&self) -> Result<Vec<u8>> {
+        if *self.cancel.borrow() {
+            return Err(Error::Cancelled);
+        }
         if self.kind == "fake-nolog" {
             return Err(Error::Tool("read fake log", "unavailable".into()));
         }

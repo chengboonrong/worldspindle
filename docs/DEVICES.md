@@ -38,7 +38,7 @@ Set `runner: simee` and `avd: ws_simee_golden` in the Android actor's `config`. 
 
 Use any installed image; `--install` downloads a missing one. Don't install your app on the golden: every clone inherits it, and a build signed with another key then fails `adb install` with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`.
 
-Each run boots a fresh clone. The golden stays unchanged. Teardown shuts down the clone and checks that its serial is gone from ADB. It then deletes the clone and checks that Simee no longer lists it. A cleanup failure quarantines the device and fails the run.
+Each run boots a fresh clone. The golden stays unchanged. Teardown shuts down the clone and checks that its serial is gone from ADB. It then deletes the clone and checks that Simee no longer lists it. A cleanup failure quarantines the device and fails the run. Simee clones boot on console ports 5618 to 5680, and SDK emulators on 5554 to 5616, so the two runners never pick the same port. Set `SIMEE_EMU_PORTS` yourself to override Simee's range; keep it clear of 5554 to 5616.
 
 ## Run the example
 

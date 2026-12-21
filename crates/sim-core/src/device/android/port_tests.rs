@@ -26,12 +26,21 @@ fn rejects_adb_serial_and_either_busy_socket() {
 #[test]
 fn exhaustion_never_probes_reserved_ports() {
     let _lock = PORT_TESTS.blocking_lock();
-    let ports: Vec<_> = (0..64)
+    let ports: Vec<_> = (0..32)
         .map(|_| reserve_port(&[], |_| true).unwrap())
         .collect();
-    assert_eq!(ports.last().unwrap().0, 5680);
+    assert_eq!(ports.last().unwrap().0, 5616);
     assert!(matches!(
         reserve_port(&[], |_| panic!("probed a reserved port")),
+        Err(Error::NoPort)
+    ));
+}
+
+#[test]
+fn sdk_never_reserves_a_port_above_5616() {
+    let _lock = PORT_TESTS.blocking_lock();
+    assert!(matches!(
+        reserve_port(&[], |p| p > 5616),
         Err(Error::NoPort)
     ));
 }
