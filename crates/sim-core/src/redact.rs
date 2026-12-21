@@ -46,10 +46,30 @@ impl Secrets {
         }
     }
 
+    /// A filter's keys and values, to match events stored masked.
+    pub fn filter(&self, f: &sim_spec::Filter) -> sim_spec::Filter {
+        (f.iter())
+            .map(|(k, v)| {
+                let mut v = v.clone();
+                self.value(&mut v);
+                (self.text(k), v)
+            })
+            .collect()
+    }
+
+    /// Raw text, and JSON, where `"` and `\` in a secret are escaped.
     pub fn bytes(&self, b: &[u8]) -> Vec<u8> {
         let mut out = b.to_vec();
-        for (i, secret) in self.0.iter().enumerate() {
-            let (needle, mask) = (secret.as_bytes(), mask(i));
+        let json = |s: &String| {
+            serde_json::to_string(s).expect("string")[1..]
+                .trim_end_matches('"')
+                .to_owned()
+        };
+        let needles = (self.0.iter().enumerate())
+            .flat_map(|(i, s)| [(s.clone(), i), (json(s), i)])
+            .collect::<Vec<_>>();
+        for (secret, i) in &needles {
+            let (needle, mask) = (secret.as_bytes(), mask(*i));
             let mut masked = Vec::with_capacity(out.len());
             let mut rest = &out[..];
             while let Some(i) = rest.windows(needle.len()).position(|w| w == needle) {
@@ -86,6 +106,13 @@ mod tests {
             s.bytes(b"\x00pass\xffpassword1"),
             b"\x00[secret:2]\xff[secret:1]"
         );
+        // A JSON file holds `"` and `\\` escaped.
+        let s = Secrets::new(vec![r#"pa"ss\w"#.into()]);
+        let json = serde_json::to_vec(&json!({"text": r#"pa"ss\w"#})).unwrap();
+        assert_eq!(s.bytes(&json), br#"{"text":"[secret:1]"}"#);
+        let mut f = sim_spec::Filter::new();
+        f.insert(r#"pa"ss\w"#.into(), json!(r#"x pa"ss\w"#));
+        assert_eq!(s.filter(&f)["[secret:1]"], json!("x [secret:1]"));
     }
 
     #[test]

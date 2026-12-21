@@ -238,28 +238,38 @@ fn app_hash(path: &Path) -> Result<String> {
 }
 
 // Variable declarations are scalar. Follow whole-value aliases even in unused declarations.
-fn resolve(v: &mut Value, vars: &BTreeMap<String, Value>, path: &str) -> Result<()> {
+// A secret's value is never read as a reference, even when it starts with `$`.
+fn resolve(
+    v: &mut Value,
+    vars: &BTreeMap<String, Value>,
+    secret: &BTreeSet<String>,
+    path: &str,
+) -> Result<()> {
     match v {
         Value::Object(map) => {
             for (k, item) in map {
-                resolve(item, vars, &format!("{path}.{k}"))?
+                resolve(item, vars, secret, &format!("{path}.{k}"))?
             }
         }
         Value::Array(a) => {
             for (i, item) in a.iter_mut().enumerate() {
-                resolve(item, vars, &format!("{path}[{i}]"))?
+                resolve(item, vars, secret, &format!("{path}[{i}]"))?
             }
         }
         _ => {
             let mut seen = BTreeSet::new();
             while let Some(key) = v.as_str().and_then(|s| s.strip_prefix('$')) {
-                if !seen.insert(key.to_owned()) {
+                let key = key.to_owned();
+                if !seen.insert(key.clone()) {
                     return Err(invalid(path, "variable cycle"));
                 }
                 *v = vars
-                    .get(key)
+                    .get(&key)
                     .ok_or_else(|| invalid(path, format!("undefined variable ${key}")))?
-                    .clone()
+                    .clone();
+                if secret.contains(&key) {
+                    break;
+                }
             }
         }
     }
@@ -284,6 +294,10 @@ fn secrets(
         let path = format!("{name}.variables.{k}");
         let secret = env(var)
             .ok_or_else(|| invalid(&path, format!("environment variable {var} is not set")))?;
+        if secret.chars().any(char::is_control) {
+            // A pasted trailing newline would be typed as Return and never masked.
+            return Err(invalid(&path, format!("{var} holds a control character")));
+        }
         if secret.chars().count() < MIN_SECRET {
             return Err(invalid(
                 &path,
@@ -293,7 +307,7 @@ fn secrets(
         *value = Value::String(secret.clone());
         found.push(secret);
     }
-    found.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    found.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
     found.dedup();
     Ok(found)
 }
@@ -304,18 +318,37 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
     } else {
         BTreeMap::new()
     };
+    let secret: BTreeSet<String> = (vars.iter())
+        .filter(|(_, v)| v.get("secret_env").is_some())
+        .map(|(k, _)| k.clone())
+        .collect();
     let secrets = secrets(name, &mut vars, |k| std::env::var(k).ok())?;
-    for (k, value) in &vars {
-        resolve(&mut value.clone(), &vars, &format!("{name}.variables.{k}"))?
+    // An error may quote a value, so no secret reaches the CLI through one.
+    let hide = |e: SpecError| match e {
+        SpecError::Invalid(path, msg) => SpecError::Invalid(
+            path,
+            (secrets.iter()).fold(msg, |m, s| m.replace(s.as_str(), "[secret]")),
+        ),
+        e => e,
+    };
+    for (k, value) in vars.iter().filter(|(k, _)| !secret.contains(*k)) {
+        resolve(
+            &mut value.clone(),
+            &vars,
+            &secret,
+            &format!("{name}.variables.{k}"),
+        )
+        .map_err(hide)?
     }
     let mut parser = Parser {
         vars,
+        secret,
         w,
         ids: BTreeSet::new(),
         faults: BTreeSet::new(),
         active: None,
     };
-    let steps = parser.steps(&format!("{name}.steps"), v["steps"].take(), false)?;
+    let steps = (parser.steps(&format!("{name}.steps"), v["steps"].take(), false)).map_err(hide)?;
     Ok(Scenario {
         id: typed(name, v["id"].take())?,
         steps,
@@ -325,6 +358,7 @@ fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
 
 struct Parser<'a> {
     vars: BTreeMap<String, Value>,
+    secret: BTreeSet<String>,
     w: &'a World,
     ids: BTreeSet<CommandId>,
     faults: BTreeSet<String>,
@@ -351,7 +385,7 @@ impl Parser<'_> {
                 Some(block) => Primitive::Parallel(self.parallel(&format!("{p}.parallel"), block)?),
                 None => {
                     let mut body = Value::Object(map);
-                    resolve(&mut body, &self.vars, &p)?;
+                    resolve(&mut body, &self.vars, &self.secret, &p)?;
                     let primitive: Primitive = typed(&p, body)?;
                     self.check(&p, &primitive, in_branch)?;
                     primitive
@@ -672,6 +706,32 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("shorter than 4"), "{err}");
+        let env = |_: &str| Some("hunter22\n".to_owned());
+        let mut newline = [("pw".to_owned(), json!({"secret_env": "PW"}))].into();
+        let err = super::secrets("s", &mut newline, env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("control character"), "{err}");
+    }
+
+    #[test]
+    fn a_secret_starting_with_a_dollar_is_a_value_not_a_reference() {
+        let vars: BTreeMap<String, serde_json::Value> = [
+            ("pw".to_owned(), json!("$plain")),
+            ("plain".to_owned(), json!("Ada")),
+            ("alias".to_owned(), json!("$pw")),
+        ]
+        .into();
+        let secret = ["pw".to_owned()].into();
+        for start in ["$pw", "$alias"] {
+            let mut v = json!(start);
+            super::resolve(&mut v, &vars, &secret, "s").unwrap();
+            assert_eq!(v, "$plain", "{start}");
+        }
+        // A plain variable is still followed.
+        let mut v = json!("$pw");
+        super::resolve(&mut v, &vars, &Default::default(), "s").unwrap();
+        assert_eq!(v, "Ada");
     }
 
     #[test]

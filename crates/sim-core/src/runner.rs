@@ -445,13 +445,12 @@ impl Runner {
     ) -> Result<Status> {
         // Journal rows are stored masked, so compare them with masked values.
         let journal = ui.is_none() && !a.source.starts_with("resource:");
-        let mut filter = a.filter.clone();
-        let mut expected = a.expected.clone();
+        let (mut filter, mut expected) = (a.filter.clone(), a.expected.clone());
+        let mut field = a.field.clone().unwrap_or_default();
         if journal {
-            filter
-                .values_mut()
-                .for_each(|v| self.journal.secrets.value(v));
+            filter = self.journal.secrets.filter(&filter);
             self.journal.secrets.value(&mut expected);
+            field = self.journal.secrets.text(&field);
         }
         let mut rows = if let Some(rows) = ui {
             rows
@@ -472,7 +471,7 @@ impl Runner {
             self.journal.rows(0)?
         };
         rows.retain(|r| journal::matches(r, &filter));
-        let field = a.field.as_deref().unwrap_or_default();
+        let field = field.as_str();
         let actual = match a.operator {
             Operator::CountEquals => Some(json!(rows.len())),
             Operator::Equals if rows.len() == 1 => journal::field(&rows[0], field)

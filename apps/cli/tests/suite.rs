@@ -122,4 +122,19 @@ fn secret_variables_come_from_the_environment_and_never_reach_disk() {
     }
     // The order ID is in the journal and the report, so it was masked there.
     assert!(masked, "the order ID was written and masked");
+
+    // A load error that would quote the value names the secret instead.
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        text.replacen("timeout_ms: 2000", "timeout_ms: $order_id", 1),
+    )
+    .unwrap();
+    let bad = run(Some(SECRET));
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        !stderr.contains("SEK") && stderr.contains("[secret]"),
+        "{stderr}"
+    );
 }

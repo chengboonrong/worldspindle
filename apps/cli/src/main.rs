@@ -112,6 +112,7 @@ async fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     };
+    let all = scenario.is_none();
     let ids: Vec<String> = match scenario {
         Some(id) => vec![id],
         None => package.scenarios.keys().cloned().collect(),
@@ -184,7 +185,7 @@ async fn main() -> ExitCode {
         cases.push(case);
     }
     signal.abort();
-    if cases.len() > 1 {
+    if all {
         let count = |s: &str| cases.iter().filter(|c| c.status == s).count();
         println!(
             "SUITE {}: {} run, {} passed, {} failed, {} other",

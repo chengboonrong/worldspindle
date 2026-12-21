@@ -79,12 +79,11 @@ impl Journal {
         fidelity: &str,
         occurred_at: u64,
         cause: Cause<'_>,
-        mut payload: Value,
+        payload: Value,
     ) -> Result<()> {
-        self.secrets.value(&mut payload);
         let seq = self.seq + 1;
         let actor = cause.actor.or(self.actor.as_ref());
-        let event = json!({
+        let mut event = json!({
             "schema_version":"0.1.0","event_id":EventId(format!("{}-{seq}",self.run)),
             "run_id":self.run,"world_id":self.world,"sequence":seq,"actor_id":actor,
             "type":kind,"occurred_at":occurred_at,"observed_at":wall_ns(),
@@ -92,6 +91,7 @@ impl Journal {
             "correlation_id":self.run,"causation_id":cause.step,
             "provenance":{"source":origin,"fidelity":fidelity},"payload":payload
         });
+        self.secrets.value(&mut event);
         self.db.execute(
             "INSERT INTO events(sequence,event) VALUES(?1,?2)",
             params![seq, event.to_string()],
@@ -113,8 +113,7 @@ impl Journal {
     // ponytail: every wake rescans the rows after the cursor; filter on type in SQL if busy worlds slow waits.
     /// Events are stored masked, so the filter is masked the same way.
     pub fn consume(&self, cursor: i64, kind: &str, filter: &Filter) -> Result<Option<i64>> {
-        let mut filter = filter.clone();
-        filter.values_mut().for_each(|v| self.secrets.value(v));
+        let (filter, kind) = (self.secrets.filter(filter), self.secrets.text(kind));
         Ok(self
             .rows(cursor)?
             .iter()

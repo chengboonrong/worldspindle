@@ -1827,14 +1827,16 @@ fn typing_selects_the_field_over_a_heading_with_its_label() {
 
 #[tokio::test]
 async fn secrets_are_masked_in_every_written_artifact() {
-    const SECRET: &str = "Hunter2-Pa$$";
+    // `"` and `\` are escaped in JSON files, so check both forms.
+    const SECRET: &str = r#"Hunter2-"Pa$$\"#;
+    const ESCAPED: &str = r#"Hunter2-\"Pa$$\\"#;
     // A wrong expectation puts the secret in a failed assertion and an error.
     let steps = format!(
         r#"
   - {{id: launch, action: {{actor: phone, operation: launch_app}}}}
-  - {{id: type_pw, action: {{actor: phone, operation: type_text, selector: {{id: name}}, text: "{SECRET}"}}}}
-  - {{id: shown, assert: {{source: "ui:phone", query: elements, filter: {{id: name}}, field: text, operator: equals, expected: "{SECRET}"}}}}
-  - {{id: wrong, assert: {{source: "ui:phone", query: elements, filter: {{id: name}}, field: text, operator: equals, expected: "x {SECRET}"}}}}
+  - {{id: type_pw, action: {{actor: phone, operation: type_text, selector: {{id: name}}, text: '{SECRET}'}}}}
+  - {{id: shown, assert: {{source: "ui:phone", query: elements, filter: {{id: name}}, field: text, operator: equals, expected: '{SECRET}'}}}}
+  - {{id: wrong, assert: {{source: "ui:phone", query: elements, filter: {{id: name}}, field: text, operator: equals, expected: 'x {SECRET}'}}}}
 "#
     );
     let (_dir, mut p) = app_world("fake", &steps);
@@ -1846,7 +1848,10 @@ async fn secrets_are_masked_in_every_written_artifact() {
     assert_eq!(shown["status"], "PASS");
     assert_eq!(shown["actual"], "[secret:1]");
     let text = serde_json::to_string(&rep).unwrap();
-    assert!(!text.contains(SECRET), "returned report");
+    assert!(
+        !text.contains(SECRET) && !text.contains(ESCAPED),
+        "returned report"
+    );
     let mut checked = 0;
     for entry in fs::read_dir(&rep.directory).unwrap() {
         let path = entry.unwrap().path();
@@ -1854,8 +1859,10 @@ async fn secrets_are_masked_in_every_written_artifact() {
             continue;
         }
         let bytes = fs::read(&path).unwrap();
-        let found = bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes());
-        assert!(!found, "{} holds the secret", path.display());
+        for s in [SECRET, ESCAPED] {
+            let found = bytes.windows(s.len()).any(|w| w == s.as_bytes());
+            assert!(!found, "{} holds the secret", path.display());
+        }
         checked += 1;
     }
     // report, lock, both journals, UI dump and device log.
