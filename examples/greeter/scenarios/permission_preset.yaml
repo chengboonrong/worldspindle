@@ -1,0 +1,18 @@
+sws_version: "0.1.0"
+id: permission_preset
+# Permissions set at launch decide without a dialog, on both platforms.
+steps:
+  - id: launch_allowed
+    action: {actor: phone, operation: launch_app, permissions: {location: allow}, timeout_ms: 60000}
+  - id: locate_allowed
+    action: {actor: phone, operation: tap, selector: {id: locate}, timeout_ms: 20000}
+  - id: allowed
+    action: {actor: phone, operation: wait_for_element, selector: {text: Location allowed}, timeout_ms: 20000}
+  - id: launch_denied
+    action: {actor: phone, operation: launch_app, permissions: {location: deny}, timeout_ms: 60000}
+  - id: locate_denied
+    action: {actor: phone, operation: tap, selector: {id: locate}, timeout_ms: 20000}
+  - id: denied
+    action: {actor: phone, operation: wait_for_element, selector: {text: Location denied}, timeout_ms: 20000}
+  - id: denied_shown
+    assert: {source: "ui:phone", query: elements, filter: {id: location}, field: text, operator: equals, expected: Location denied}

@@ -74,6 +74,17 @@
                 { "enum": ["up", "down", "left", "right"] },
                 { "$ref": "#/$defs/variable" }
               ]
+            },
+            "permissions": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": { "enum": ["location", "microphone", "contacts", "calendar", "camera", "notifications"] },
+              "additionalProperties": {
+                "anyOf": [
+                  { "enum": ["allow", "deny", "ask"] },
+                  { "$ref": "#/$defs/variable" }
+                ]
+              }
             }
           }
         },

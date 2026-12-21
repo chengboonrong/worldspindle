@@ -310,3 +310,82 @@ fn selectors_match_one_field_exactly() {
         "text never matches an id selector"
     );
 }
+
+/// From `dumpsys package` on API 36, trimmed. Install permissions use the
+/// same line shape and must not count as runtime grants.
+const DUMPSYS: &str = "    requested permissions:
+      android.permission.ACCESS_FINE_LOCATION
+      android.permission.ACCESS_COARSE_LOCATION
+      Com.vendor.permission.LEGACY
+      android.permission.RECORD_AUDIO
+      android.permission.INTERNET
+    install permissions:
+      android.permission.INTERNET: granted=true
+    User 0: ceDataInode=134709 installed=true
+      runtime permissions:
+        android.permission.ACCESS_FINE_LOCATION: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED|524288]
+        android.permission.ACCESS_COARSE_LOCATION: granted=false, flags=[ USER_SENSITIVE_WHEN_GRANTED]
+      disabledComponents:
+        android.permission.CAMERA: granted=true
+";
+
+#[test]
+fn android_grants_are_read_from_runtime_permissions_only() {
+    let [fine, coarse] = android::permission_names(Permission::Location) else {
+        panic!("location maps to two permissions")
+    };
+    assert_eq!(android::granted(DUMPSYS, fine), Some(true));
+    assert_eq!(android::granted(DUMPSYS, coarse), Some(false));
+    // Requested but in its default state, so not in the runtime list. A name
+    // that starts with a capital letter does not end the requested list.
+    assert_eq!(
+        android::granted(DUMPSYS, "android.permission.RECORD_AUDIO"),
+        Some(false)
+    );
+    // Install permissions are not runtime grants.
+    assert_eq!(
+        android::granted(DUMPSYS, "android.permission.INTERNET"),
+        Some(false)
+    );
+    for absent in [
+        "android.permission.CAMERA",
+        "android.permission.ACCESS_FINE",
+    ] {
+        assert_eq!(android::granted(DUMPSYS, absent), None, "{absent}");
+    }
+    assert_eq!(android::granted("no sections", fine), None);
+}
+
+#[test]
+fn android_sets_only_the_names_the_app_requests() {
+    let coarse_only = "    requested permissions:
+      android.permission.ACCESS_COARSE_LOCATION
+      android.permission.READ_CONTACTS
+    User 0: installed=true
+";
+    assert_eq!(
+        android::requested(coarse_only, Permission::Location),
+        ["android.permission.ACCESS_COARSE_LOCATION"]
+    );
+    assert_eq!(
+        android::requested(coarse_only, Permission::Contacts),
+        ["android.permission.READ_CONTACTS"]
+    );
+    assert!(android::requested(coarse_only, Permission::Camera).is_empty());
+    assert_eq!(android::requested(DUMPSYS, Permission::Location).len(), 2);
+}
+
+#[test]
+fn ios_cannot_set_camera_or_notifications() {
+    for p in [
+        Permission::Location,
+        Permission::Microphone,
+        Permission::Contacts,
+        Permission::Calendar,
+        Permission::Camera,
+        Permission::Notifications,
+    ] {
+        assert_eq!(ios::privacy_service(p).is_some(), p.on_ios(), "{p:?}");
+        assert!(!android::permission_names(p).is_empty(), "{p:?}");
+    }
+}

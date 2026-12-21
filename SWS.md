@@ -39,20 +39,22 @@ Versioned YAML validated in **two passes**:
 ## App actor operations ([ADR 0006](docs/adr/0006-app-actors.md))
 Only app actors accept UI operations. Payment and receipt operations stay with cashiers.
 
-| Operation | `selector` | `text` | `direction` | `args` |
-| --- | --- | --- | --- | --- |
-| `launch_app` | forbidden | forbidden | forbidden | forbidden |
-| `tap`, `wait_for_element` | required | forbidden | forbidden | forbidden |
-| `type_text` | required | required | forbidden | forbidden |
-| `clear_text` | required | forbidden | forbidden | forbidden |
-| `press_back` | forbidden | forbidden | forbidden | forbidden |
-| `swipe` | optional | forbidden | required | forbidden |
-| `scroll_to` | required | forbidden | required | forbidden |
-| `submit_payment`, `print_receipt` | forbidden | forbidden | forbidden | required |
+| Operation | `selector` | `text` | `direction` | `permissions` | `args` |
+| --- | --- | --- | --- | --- | --- |
+| `launch_app` | forbidden | forbidden | forbidden | optional | forbidden |
+| `tap`, `wait_for_element` | required | forbidden | forbidden | forbidden | forbidden |
+| `type_text` | required | required | forbidden | forbidden | forbidden |
+| `clear_text` | required | forbidden | forbidden | forbidden | forbidden |
+| `press_back` | forbidden | forbidden | forbidden | forbidden | forbidden |
+| `swipe` | optional | forbidden | required | forbidden | forbidden |
+| `scroll_to` | required | forbidden | required | forbidden | forbidden |
+| `submit_payment`, `print_receipt` | forbidden | forbidden | forbidden | forbidden | required |
 
 - `launch_app` stops a running instance first and ends when the app is in front.
+- `permissions` on `launch_app` ([ADR 0008](docs/adr/0008-permissions-and-system-dialogs.md)) sets runtime permissions before the app starts: `permissions: {location: allow, microphone: deny}`. Names are `location`, `microphone`, `contacts`, `calendar`, `camera` and `notifications`; iOS simulators cannot set the last two, so iOS actors reject them. `allow` and `deny` decide without a dialog. `ask` resets the permission, so the app's next request shows the system dialog. On Android only the platform permissions the app declares are set, and a name the app declares none of fails the launch with outcome `runtime_unavailable`.
+- System permission dialogs appear in the accessibility tree, so `tap` and `wait_for_element` reach their buttons. Their labels differ by platform and OS version; see [Devices](docs/DEVICES.md#system-permission-dialogs).
 - A `selector` has exactly one of `id` (an Android resource ID name or an iOS accessibility identifier) or `text` (visible text). It waits for exactly one match within `timeout_ms`. Several matches end the step with outcome `error`, even if some are off-screen.
-- `type_text` taps its element, then types. Typed and matched text uses letters, digits, space and `_.,@-`, up to 128 characters.
+- `type_text` taps its element, then types. Typed text uses letters, digits, space and `_.,@-`, up to 128 characters. Selector `text` is only compared with the tree, so it may hold any characters except control characters, up to 128 bytes, such as `Don’t Allow`. Text that starts with `$` is read as a variable.
 - `clear_text` taps its element, waits until its text reads the same twice 250 ms apart, then deletes that many characters both before and after the cursor, so it does not matter where the tap put the cursor. It repeats until a pass leaves the text unchanged. An empty field may show its placeholder, which only adds harmless deletions. A field whose text keeps changing ends the step with `timeout`. Follow it with `type_text` to replace a value.
 - `press_back` presses Android's system back button (`KEYCODE_BACK`) and ends once the key is sent. Only `android-app` actors accept it: iOS has no system back button, so a scenario on an `ios-app` actor fails to load. Back first closes an open soft keyboard, so an app sees the press only once the keyboard is gone. Follow it with `wait_for_element` for what back should show.
 - `swipe` moves the **finger** `up`, `down`, `left` or `right` for 500 ms inside the selected element or, without a selector, the screen. Swiping up reveals content below.

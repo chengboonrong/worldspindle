@@ -22,3 +22,5 @@ scenarios:
   - scenarios/greet_wrong_name_negative.yaml
   - scenarios/scroll.yaml
   - scenarios/clear.yaml
+  - scenarios/permission_preset.yaml
+  - scenarios/permission_dialog_ios.yaml

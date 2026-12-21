@@ -443,6 +443,15 @@ impl Parser<'_> {
                         || matches!(actor, Some(Actor::AndroidApp(_))),
                     "press_back needs an android-app actor; iOS has no system back button",
                 )?;
+                check(
+                    // The schema already rejects an empty map.
+                    a.permissions.as_ref().is_none_or(|p| {
+                        a.operation == Operation::LaunchApp
+                            && (!matches!(actor, Some(Actor::IosApp(_)))
+                                || p.keys().all(|k| k.on_ios()))
+                    }),
+                    "permissions are for launch_app, and iOS cannot set camera or notifications",
+                )?;
                 if a.operation.is_ui() {
                     check(a.args.is_none(), "UI operations do not take args")?;
                     if matches!(a.operation, Operation::Swipe | Operation::ScrollTo) {
@@ -456,7 +465,7 @@ impl Parser<'_> {
                     let selector = a.selector.as_ref().is_none_or(|s| {
                         match (s.id.as_deref(), s.text.as_deref()) {
                             (Some(id), None) => token(id),
-                            (None, Some(text)) => ui_text(text),
+                            (None, Some(text)) => selector_text(text),
                             _ => false,
                         }
                     });
@@ -559,8 +568,13 @@ pub fn token(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
 }
-/// Text a scenario may type or match. The alphabet stays safe in the device
-/// shell that `adb shell input text` runs through.
+/// Selector text is only compared with the UI tree, never passed to a tool,
+/// so it may hold what system dialogs show, such as `Don’t Allow`.
+fn selector_text(s: &str) -> bool {
+    (1..=128).contains(&s.len()) && !s.chars().any(char::is_control)
+}
+/// Text a scenario may type. The alphabet stays safe in the device shell that
+/// `adb shell input text` runs through.
 pub fn ui_text(s: &str) -> bool {
     // A leading dash would read as an option to `input` or `idb`.
     (1..=128).contains(&s.len())

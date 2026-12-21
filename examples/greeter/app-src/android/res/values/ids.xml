@@ -3,6 +3,8 @@
     <item type="id" name="name" />
     <item type="id" name="greet" />
     <item type="id" name="greeting" />
+    <item type="id" name="locate" />
+    <item type="id" name="location" />
     <item type="id" name="row-1" />
     <item type="id" name="row-2" />
     <item type="id" name="row-3" />

@@ -241,3 +241,39 @@ Findings during verification:
 
 One independent Claude review found no code defects. Not verified: `logcat -c` failing just after boot, which some images reportedly do (it is a boot error here, with normal cleanup); a `plutil` failure leaving no simulator, checked only by reading the code because the tool paths cannot be faked; and very chatty apps nearing 8 MiB.
 
+
+# MVP · Permissions and system dialogs · 20 December 2026
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo test --workspace --locked` | 111 passed, 0 failed, 4 ignored (live device tests) |
+| `ios_greeter_end_to_end`, iOS 27.0 simulator | Passed: `greet`, `scroll`, `permission_preset`, `permission_dialog_ios` PASS, the negative scenario FAIL as expected. Every run deleted its simulator and stopped its idb companion |
+| `android_greeter_end_to_end` through Simee (`ws_simee_golden`, API 36) | Passed: `greet`, `scroll`, `permission_preset`, `permission_dialog_android` PASS, the negative scenario FAIL as expected. Every clone was deleted and ADB listed no device afterwards |
+
+After rebasing onto `main` with #8 and #9 (`clear_text`): `cargo test --workspace --locked` gave 117 passed, 0 failed, 4 ignored. `ios_greeter_end_to_end` (616 s) and `android_greeter_end_to_end` through Simee (193 s) both passed with `greet`, `scroll`, `clear`, `permission_preset` and the platform's dialog scenario PASS and the negative scenario FAIL as expected. Every simulator and clone was deleted.
+
+After a second rebase onto `main` with #11 (`press_back`) and #12 (device logs), 21 December 2026: `cargo test --workspace --locked` gave 129 passed, 0 failed, 4 ignored. `ios_greeter_end_to_end` passed in 705 s. `android_greeter_end_to_end` through Simee passed on the third run in 268 s, with `greet`, `scroll`, `clear`, `back`, `permission_preset` and `permission_dialog_android` PASS and the negative scenario FAIL as expected. The two earlier Android runs failed in code this change does not touch: once `clear_name` reached its 20 s limit, and once the `back` run's log held no Greeter lines, because system messages filled the 6,000 lines logcat keeps per buffer. No clone was left behind.
+
+Probes before the design (Greeter fixture, which asks for location when Locate is pressed):
+- iOS: idb `describe-all` listed the alert's `Allow Once`, `Allow While Using App` and `Don’t Allow` buttons, and no app elements while the alert was up. `idb ui tap` on a button dismissed it. `simctl privacy grant`, `revoke` and `reset` gave "Location allowed", "Location denied" without a dialog, and the dialog again.
+- Android: the UIAutomator dump listed the permission controller dialog. `pm revoke` alone let the app ask again; revoking and setting `user-set user-fixed` gave "Location denied" without a dialog; clearing those flags brought the dialog back. `pm grant` of an undeclared permission (`CAMERA`) exited 0 and changed nothing, which is why Android reads `dumpsys package` back. The deny button's ID changed from `permission_deny_button` to `permission_deny_and_dont_ask_again_button` after a first refusal; its text stayed `Don’t allow`.
+
+Live step times: iOS `permission_dialog_ios` tapped `Allow While Using App` in 1.0 s and `Don’t Allow` in 0.5 s; Android `permission_dialog_android` tapped `permission_allow_foreground_only_button` and `Don’t allow` in 2.8 s and 2.4 s.
+
+Findings fixed during verification:
+- The first Android run failed `permission_dialog_android` at `launch_app` with `location: ask`: "does not request ACCESS_FINE_LOCATION". On a fresh install, a requested permission in its default state is not in the `runtime permissions` list. Declaration is now read from `requested permissions`, and a missing runtime entry counts as not granted. A unit test covers it, and treating a missing entry as granted makes that test fail.
+- A first iOS live run overlapped with mutation builds of `sim-cli`, which the live test runs per scenario, so its result was discarded and the test was run again with no builds alongside.
+
+One Claude code-reviewer found no blocking defect. Fixed from its findings:
+- `location` required both fine and coarse names, so an app requesting only coarse location would fail. Android now sets only the names the app requests (unit test with a coarse-only dump), and `contacts` and `calendar` include their write permissions on the same terms.
+- The `dumpsys` section parser ended a list at the first line not starting with a lowercase letter. It now ends at a line indented no deeper than the heading; a test adds a capitalised permission name.
+- Two doc comments had moved to the wrong functions, and a loader check duplicated the schema's non-empty rule and could never fail; the check was removed.
+- Selector text starting with `$` is read as a variable; SWS.md says so.
+
+Left as documented limits: Android permissions on emulators with several users, and whether `deny` stops a dialog for an app that requests write permissions too.
+
+Mutations caught: dropping the iOS camera/notifications check, the runtime-section bound in the `dumpsys` parser, the widened selector text, the runner's `permit` call, and the fake's undeclared-permission error.
+
+Not verified: permissions other than `location` on devices (the mappings follow each platform's documented names); notifications on Android API 32 and earlier, where `POST_NOTIFICATIONS` does not exist; dialog labels in other OS versions or languages. A pre-existing Simee unit test, `no_matching_serial_at_deadline_is_a_lookup_error`, failed 4 of 20 runs on `main` and 1 of 20 here; it is unrelated to this change.

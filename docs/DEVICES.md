@@ -79,7 +79,7 @@ actors:
 - `press_back` presses Android's back button. The [back example](../examples/greeter/scenarios/back.yaml) runs on the Android worlds only.
 - `tap`, `type_text`, `clear_text` and `wait_for_element` take `selector: {id: ...}` or `selector: {text: ...}`. An `id` is an Android resource ID name, such as `login` for `com.example.app:id/login`, or an iOS `accessibilityIdentifier`. A selector waits for exactly one match within `timeout_ms`, and several matches are an error.
 - `assert` with `source: "ui:<actor>"` and `query: elements` reads the live tree. Rows have `id`, `text`, `enabled` and `frame`.
-- Typed and matched text may use letters, digits, space and `_.,@-`.
+- Typed text may use letters, digits, space and `_.,@-`. Selector `text` may hold any characters except control characters, such as `Don’t Allow`.
 
 List device types with `xcrun simctl list devicetypes` and runtimes with `xcrun simctl list runtimes`. Use a simulator build of your app (`-sdk iphonesimulator`), not a device build.
 
@@ -99,6 +99,34 @@ cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture both_
 
 These tests run locally, not in hosted CI. Run them before pushing a change to the device drivers. `WORLDSPINDLE_AVD`, `WORLDSPINDLE_IOS_DEVICE`, `WORLDSPINDLE_BOOT_TIMEOUT_MS` and `WORLDSPINDLE_RUNS_DIR` override the AVD name, the simulator device type and the boot limit, and set where run directories are kept.
 
+## System permission dialogs
+
+Prefer setting permissions at launch. The result does not depend on dialog labels, and no dialog appears:
+
+```yaml
+action: {actor: phone, operation: launch_app, permissions: {location: allow}}
+```
+
+| Permission | iOS (`simctl privacy`) | Android (`pm`) |
+| --- | --- | --- |
+| `location` | `location` (while in use) | `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION` |
+| `microphone` | `microphone` | `RECORD_AUDIO` |
+| `contacts` | `contacts` | `READ_CONTACTS`, `WRITE_CONTACTS` |
+| `calendar` | `calendar` | `READ_CALENDAR`, `WRITE_CALENDAR` |
+| `camera` | not settable | `CAMERA` |
+| `notifications` | not settable | `POST_NOTIFICATIONS` (API 33 and later) |
+
+On iOS, `allow`, `deny` and `ask` run `simctl privacy grant`, `revoke` and `reset`. On Android, `allow` grants, `deny` revokes and marks the permission user-fixed so the app cannot ask again, and `ask` revokes and clears that flag. Android changes only the names the app declares, so an app asking only for coarse location works, and a name it declares none of fails the launch. It then reads the result back from `dumpsys package`, because `pm grant` succeeds silently for a permission the app does not declare. iOS has no read-back. Only `location` has been run on devices; the other names follow each platform's documented names.
+
+To test the dialog itself, set `ask` and tap its buttons like any element. On both platforms the dialog is in the accessibility tree while it is shown, and the app's own elements are not. Labels seen in testing:
+
+| | iOS 27.0 simulator | Android API 36 (Google APIs) |
+| --- | --- | --- |
+| Allow | `{text: Allow While Using App}`, `{text: Allow Once}` | `{id: permission_allow_foreground_only_button}`, `{id: permission_allow_one_time_button}` |
+| Deny | `{text: "Don’t Allow"}` (typographic apostrophe) | `{text: "Don’t allow"}` |
+
+On Android the deny button's ID changes after a first refusal (`permission_deny_button`, then `permission_deny_and_dont_ask_again_button`), so match its text. Labels depend on the OS version and language. The [dialog scenarios](../examples/greeter/scenarios/) show both platforms.
+
 ## Limits
 
-No system dialog handling yet. `press_back` is Android only; on iOS, tap the app's own back control with a selector. `clear_text` deletes the length the tree shows, so a field that shows less than it holds (a secure field, or text truncated for display) can keep characters. Visibility for `scroll_to` uses the whole screen frame, so an element under the status bar counts as visible. A `swipe` on a partly off-screen element uses its full frame, as `tap` uses its centre. Boots are sequential. Physical devices are out of scope.
+Dialogs other than permission requests have no preset, so tap them by label. Android permissions are set and read for the default user; emulators with several users are untested. `press_back` is Android only; on iOS, tap the app's own back control with a selector. `clear_text` deletes the length the tree shows, so a field that shows less than it holds (a secure field, or text truncated for display) can keep characters. Visibility for `scroll_to` uses the whole screen frame, so an element under the status bar counts as visible. A `swipe` on a partly off-screen element uses its full frame, as `tap` uses its centre. Boots are sequential. Physical devices are out of scope.

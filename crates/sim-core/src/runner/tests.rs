@@ -864,6 +864,68 @@ async fn cancellation_skips_device_log_after_launch() {
 }
 
 #[tokio::test]
+async fn permissions_are_set_before_each_launch() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app, permissions: {location: deny}}}
+  - {id: relaunch, action: {actor: phone, operation: launch_app, permissions: {location: ask}}}
+  - {id: plain, action: {actor: phone, operation: launch_app}}
+  - {id: up, assert: {source: "ui:phone", query: elements, filter: {id: greet}, operator: count_equals, expected: 1}}
+"#;
+    let (_dir, p) = app_world("fake", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!([
+            "permit Location Deny",
+            "launch",
+            "permit Location Ask",
+            "launch",
+            "launch"
+        ])
+    );
+    let accepted: Vec<_> = events(&rep)
+        .into_iter()
+        .filter(|e| e["type"] == "action.accepted")
+        .collect();
+    assert_eq!(
+        accepted[0]["payload"]["permissions"],
+        json!({"location":"deny"})
+    );
+    // Launches without permissions journal exactly as before.
+    assert_eq!(
+        accepted[2]["payload"],
+        json!({"operation":"launch_app","selector":null})
+    );
+}
+
+#[tokio::test]
+async fn a_permission_the_app_does_not_request_stops_the_launch() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app, permissions: {location: allow, camera: allow}}}
+  - {id: up, assert: {source: "ui:phone", query: elements, filter: {id: greet}, operator: count_equals, expected: 1}}
+"#;
+    let (_dir, p) = app_world("fake", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(step(&rep, "launch")["outcome"], "runtime_unavailable");
+    assert!(
+        rep.errors
+            .iter()
+            .any(|e| e.contains("does not request Camera")),
+        "{:?}",
+        rep.errors
+    );
+    // Location was set, then camera failed, and the app never started.
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["permit Location Allow"])
+    );
+}
+
+#[tokio::test]
 async fn scroll_to_swipes_up_until_an_offscreen_row_is_visible() {
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}

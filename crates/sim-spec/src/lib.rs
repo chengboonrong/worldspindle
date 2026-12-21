@@ -216,6 +216,9 @@ pub struct Action {
     /// Finger motion for `swipe`, content travel for `scroll_to`.
     #[serde(default)]
     pub direction: Option<Direction>,
+    /// `launch_app` only. Applied before the app starts.
+    #[serde(default)]
+    pub permissions: Option<BTreeMap<Permission, Grant>>,
     #[serde(default)]
     pub expect_outcome: Expected,
 }
@@ -264,6 +267,32 @@ pub enum Direction {
     Down,
     Left,
     Right,
+}
+/// A runtime permission both platforms can set without a dialog, except
+/// `camera` and `notifications`, which iOS simulators cannot set.
+#[derive(Debug, Deserialize, Serialize, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Location,
+    Microphone,
+    Contacts,
+    Calendar,
+    Camera,
+    Notifications,
+}
+impl Permission {
+    pub fn on_ios(self) -> bool {
+        !matches!(self, Self::Camera | Self::Notifications)
+    }
+}
+/// `allow` and `deny` decide without a dialog. `ask` resets the permission so
+/// the app's next request shows the system dialog.
+#[derive(Debug, Deserialize, Serialize, Copy, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Grant {
+    Allow,
+    Deny,
+    Ask,
 }
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

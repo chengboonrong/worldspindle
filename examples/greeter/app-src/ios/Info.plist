@@ -10,6 +10,7 @@
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+    <key>NSLocationWhenInUseUsageDescription</key><string>Greeter shows whether location is allowed.</string>
     <key>UILaunchScreen</key><dict/>
     <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 </dict>

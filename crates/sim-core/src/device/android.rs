@@ -9,9 +9,10 @@ use crate::{
     process::output,
 };
 use serde_json::{Value, json};
-use sim_spec::{AndroidApp, AndroidRunner};
+use sim_spec::{AndroidApp, AndroidRunner, Grant, Permission};
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     env,
     net::TcpListener,
     path::{Path, PathBuf},
@@ -212,6 +213,54 @@ impl App {
             .await
             .map_err(adb_err("adb shell"))?;
         String::from_utf8(out).map_err(|_| Error::Invalid("adb shell"))
+    }
+
+    /// Sets each permission with `pm`, then reads it back, because `pm grant`
+    /// succeeds silently for a permission the app does not request. Only the
+    /// names the app requests are set, so an app asking only for coarse
+    /// location works. `deny` also marks them user-fixed so the app cannot
+    /// ask again, as on iOS.
+    pub async fn permit(&self, permissions: &BTreeMap<Permission, Grant>) -> Result<()> {
+        let package = self.component.split('/').next().unwrap_or_default();
+        let before = self.dumpsys(package).await?;
+        let mut set = Vec::new();
+        for (&permission, &grant) in permissions {
+            let names = requested(&before, permission);
+            let (first, flags) = match grant {
+                Grant::Allow => ("grant", "clear-permission-flags"),
+                Grant::Deny => ("revoke", "set-permission-flags"),
+                Grant::Ask => ("revoke", "clear-permission-flags"),
+            };
+            let start = set.len();
+            for name in names {
+                self.shell(&["pm", flags, package, name, "user-set", "user-fixed"])
+                    .await?;
+                self.shell(&["pm", first, package, name]).await?;
+                set.push((name, grant));
+            }
+            if set.len() == start {
+                return Err(Error::Tool(
+                    "permissions",
+                    format!("{package} requests no {permission:?} permission"),
+                ));
+            }
+        }
+        let after = self.dumpsys(package).await?;
+        for (name, grant) in set {
+            if granted(&after, name) != Some(grant == Grant::Allow) {
+                return Err(Error::Tool("permissions", format!("{name} did not change")));
+            }
+        }
+        Ok(())
+    }
+
+    async fn dumpsys(&self, package: &str) -> Result<String> {
+        let args = ["-s", &self.serial, "shell", "dumpsys", "package", package];
+        let out = (self.android)
+            .adb_run(&args, 4 * 1024 * 1024, Duration::from_secs(30), true)
+            .await
+            .map_err(adb_err("dumpsys package"))?;
+        String::from_utf8(out).map_err(|_| Error::Invalid("dumpsys package"))
     }
 
     pub async fn launch(&self) -> Result<()> {
@@ -585,6 +634,58 @@ fn free_port(taken: &[String]) -> Result<u16> {
                 && TcpListener::bind(("127.0.0.1", *p + 1)).is_ok()
         })
         .ok_or(Error::NoPort)
+}
+
+pub(super) fn permission_names(p: Permission) -> &'static [&'static str] {
+    match p {
+        Permission::Location => &[
+            "android.permission.ACCESS_FINE_LOCATION",
+            "android.permission.ACCESS_COARSE_LOCATION",
+        ],
+        Permission::Microphone => &["android.permission.RECORD_AUDIO"],
+        Permission::Contacts => &[
+            "android.permission.READ_CONTACTS",
+            "android.permission.WRITE_CONTACTS",
+        ],
+        Permission::Calendar => &[
+            "android.permission.READ_CALENDAR",
+            "android.permission.WRITE_CALENDAR",
+        ],
+        Permission::Camera => &["android.permission.CAMERA"],
+        Permission::Notifications => &["android.permission.POST_NOTIFICATIONS"],
+    }
+}
+
+/// The platform names for `p` that the app requests.
+pub(super) fn requested(dump: &str, p: Permission) -> Vec<&'static str> {
+    (permission_names(p).iter().copied())
+        .filter(|name| granted(dump, name).is_some())
+        .collect()
+}
+
+/// Whether `dumpsys package` shows `name` as granted, or `None` when the app
+/// does not request it. A requested permission in its default state is left
+/// out of the runtime list, so missing there means not granted.
+pub(super) fn granted(dump: &str, name: &str) -> Option<bool> {
+    let is_name = |l: &&str| l.split([':', ',']).next() == Some(name);
+    section(dump, "requested permissions:")
+        .any(|l| is_name(&l))
+        .then(|| {
+            section(dump, "runtime permissions:")
+                .find(is_name)
+                .is_some_and(|l| l.contains(": granted=true"))
+        })
+}
+
+/// The entries indented under a `dumpsys` heading. A line indented no deeper
+/// than the heading, or a blank one, ends the section.
+fn section<'a>(dump: &'a str, heading: &'static str) -> impl Iterator<Item = &'a str> {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut lines = dump.lines().skip_while(move |l| l.trim() != heading);
+    let depth = lines.next().map(indent);
+    lines
+        .take_while(move |l| depth.is_some_and(|d| !l.trim().is_empty() && indent(l) > d))
+        .map(str::trim)
 }
 
 /// The `package/activity` line of `cmd package resolve-activity --brief`.

@@ -4,7 +4,9 @@
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot, on_path};
 use crate::process::output;
 use serde_json::{Value, json};
+use sim_spec::{Grant, Permission};
 use std::{
+    collections::BTreeMap,
     env,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -131,6 +133,26 @@ impl App {
         )
         .await
         .map_err(Error::tool("idb"))
+    }
+
+    /// `simctl privacy` has no read-back, so its exit status is the check.
+    pub async fn permit(&self, permissions: &BTreeMap<Permission, Grant>) -> Result<()> {
+        for (&permission, &grant) in permissions {
+            let action = match grant {
+                Grant::Allow => "grant",
+                Grant::Deny => "revoke",
+                Grant::Ask => "reset",
+            };
+            let service = privacy_service(permission).ok_or(Error::Tool(
+                "simctl privacy",
+                format!("cannot set {permission:?}"),
+            ))?;
+            let args = ["privacy", &self.udid, action, service, &self.bundle_id];
+            simctl(&args, Duration::from_secs(30), Some(self.cancel.clone()))
+                .await
+                .map_err(Error::tool("simctl privacy"))?;
+        }
+        Ok(())
     }
 
     pub async fn launch(&self) -> Result<()> {
@@ -328,6 +350,17 @@ pub(super) fn log_args(udid: &str, executable: &str, elapsed: Duration) -> Resul
         "--predicate".into(),
         format!(r#"process == "{executable}""#),
     ])
+}
+
+/// The loader already rejects permissions iOS simulators cannot set.
+pub(super) fn privacy_service(p: Permission) -> Option<&'static str> {
+    match p {
+        Permission::Location => Some("location"),
+        Permission::Microphone => Some("microphone"),
+        Permission::Contacts => Some("contacts"),
+        Permission::Calendar => Some("calendar"),
+        Permission::Camera | Permission::Notifications => None,
+    }
 }
 
 pub(super) fn udid_ok(s: &str) -> bool {

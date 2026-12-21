@@ -8,7 +8,8 @@
 //! `fake-leak` is cancelled during boot and then fails to clean up.
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use sim_spec::{Grant, Permission};
+use std::{cell::RefCell, collections::BTreeMap};
 
 /// A 1x1 PNG.
 pub(crate) const PNG: &[u8] = &[
@@ -74,6 +75,19 @@ impl Fake {
     }
     fn log(&self, entry: String) {
         self.state.borrow_mut().log.push(entry);
+    }
+    /// Like the Greeter, it requests only location.
+    pub fn permit(&self, permissions: &BTreeMap<Permission, Grant>) -> Result<()> {
+        for (p, g) in permissions {
+            if *p != Permission::Location {
+                return Err(Error::Tool(
+                    "permissions",
+                    format!("fake does not request {p:?}"),
+                ));
+            }
+            self.log(format!("permit {p:?} {g:?}"));
+        }
+        Ok(())
     }
     pub fn launch(&self) -> Result<()> {
         let mut s = self.state.borrow_mut();

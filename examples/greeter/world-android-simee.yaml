@@ -23,3 +23,5 @@ scenarios:
   - scenarios/scroll.yaml
   - scenarios/clear.yaml
   - scenarios/back.yaml
+  - scenarios/permission_preset.yaml
+  - scenarios/permission_dialog_android.yaml

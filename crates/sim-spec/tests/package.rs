@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use sim_spec::{OnFailure, Primitive, SpecError, load};
+use sim_spec::{Grant, OnFailure, Permission, Primitive, SpecError, load};
 use std::fs;
 const WORLD: &str = include_str!("../../../examples/restaurant/world.yaml");
 const CASE: &str = include_str!("../../../examples/restaurant/scenarios/payment_recovery.yaml");
@@ -545,6 +545,98 @@ steps:
   - {id: back, action: {actor: droid, operation: press_back}}
 "#;
     app_package(APP_WORLD, case).unwrap();
+}
+
+#[test]
+fn permission_steps_and_dialog_selectors() {
+    let case = r#"sws_version: "0.1.0"
+id: case
+variables: {answer: deny}
+steps:
+  - {id: droid_launch, action: {actor: droid, operation: launch_app, permissions: {location: allow, camera: deny, notifications: ask}}}
+  - {id: iphone_launch, action: {actor: iphone, operation: launch_app, permissions: {location: $answer, microphone: ask}}}
+  - {id: refuse, action: {actor: iphone, operation: tap, selector: {text: "Don’t Allow"}}}
+  - {id: asked, action: {actor: droid, operation: wait_for_element, selector: {text: "Allow Greeter to access this device’s location?"}}}
+"#;
+    let p = app_package(APP_WORLD, case).unwrap();
+    let Primitive::Action(a) = &p.scenarios["case"].steps[1].primitive else {
+        panic!("action")
+    };
+    let permissions = a.permissions.as_ref().unwrap();
+    assert_eq!(permissions[&Permission::Location], Grant::Deny);
+    assert_eq!(permissions[&Permission::Microphone], Grant::Ask);
+}
+
+#[test]
+fn invalid_permission_steps() {
+    let only = "permissions are for launch_app";
+    for (old, new, reason) in [
+        (
+            "operation: launch_app}",
+            "operation: launch_app, permissions: {}}",
+            "/action/permissions",
+        ),
+        (
+            "operation: launch_app}",
+            "operation: launch_app, permissions: {location: maybe}}",
+            "/action/permissions/location",
+        ),
+        (
+            "operation: launch_app}",
+            "operation: launch_app, permissions: {bluetooth: allow}}",
+            "/action/permissions",
+        ),
+        (
+            "operation: tap, selector: {text: Greet}",
+            "operation: tap, selector: {text: Greet}, permissions: {location: allow}",
+            only,
+        ),
+        (
+            "operation: wait_for_element, selector: {text: \"Hello, Ada\"}",
+            "operation: launch_app, permissions: {camera: allow}",
+            only,
+        ),
+        (
+            "operation: wait_for_element, selector: {text: \"Hello, Ada\"}",
+            "operation: launch_app, permissions: {notifications: deny}",
+            only,
+        ),
+        // Selector text may hold dialog punctuation, but not control characters.
+        (
+            "selector: {text: Greet}",
+            "selector: {text: \"Gre\\u0007et\"}",
+            "invalid selector",
+        ),
+        // Typed text keeps the shell-safe alphabet.
+        ("text: $who", "text: \"Don’t\"", "invalid text"),
+    ] {
+        let case = APP_CASE.replace(old, new);
+        assert_ne!(case, APP_CASE, "{old}");
+        let err = app_package(APP_WORLD, &case).unwrap_err().to_string();
+        assert!(err.contains(reason), "{new}: {err}");
+    }
+    let long = "x".repeat(129);
+    let case = APP_CASE.replace(
+        "selector: {text: Greet}",
+        &format!("selector: {{text: {long}}}"),
+    );
+    let err = app_package(APP_WORLD, &case).unwrap_err().to_string();
+    assert!(err.contains("invalid selector"), "{err}");
+    // A variable passes the schema; the typed pass rejects its value.
+    let case = APP_CASE
+        .replace("{who: Ada}", "{who: Ada, answer: maybe}")
+        .replace(
+            "operation: launch_app}",
+            "operation: launch_app, permissions: {location: $answer}}",
+        );
+    let err = app_package(APP_WORLD, &case).unwrap_err().to_string();
+    assert!(err.contains("maybe"), "{err}");
+    let case = CASE.replace(
+        "operation: submit_payment",
+        "operation: submit_payment\n      permissions: {location: allow}",
+    );
+    let err = validate(WORLD, &case).unwrap_err().to_string();
+    assert!(err.contains(only), "{err}");
 }
 
 #[test]
