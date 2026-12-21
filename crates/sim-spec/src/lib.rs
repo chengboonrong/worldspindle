@@ -229,7 +229,8 @@ impl Action {
     }
 }
 /// Exactly one field. `id` is an Android resource ID name or an iOS
-/// accessibility identifier. `text` is the element's visible text.
+/// accessibility identifier. `text` is the element's visible text or
+/// accessible label, whole or one line of it.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Selector {

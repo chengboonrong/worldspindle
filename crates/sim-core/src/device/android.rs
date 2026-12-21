@@ -274,11 +274,18 @@ impl App {
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        let xml = (self.android)
-            .ui(&self.serial)
-            .await
-            .map_err(adb_err("UIAutomator"))?;
-        parse(&xml)
+        // While a window changes, UIAutomator can print "null root node" and
+        // write no tree. Read up to three times before giving up.
+        let mut tries = 1;
+        loop {
+            match self.android.ui(&self.serial).await {
+                Err(AndroidError::Invalid("XML")) if tries < 3 => {
+                    tries += 1;
+                    sleep(Duration::from_millis(250)).await;
+                }
+                xml => return parse(&xml.map_err(adb_err("UIAutomator"))?),
+            }
+        }
     }
 
     pub async fn tap(&self, x: i64, y: i64) -> Result<()> {
@@ -341,6 +348,31 @@ impl App {
     }
 
     pub async fn type_text(&self, text: &str) -> Result<()> {
+        // A Flutter field drops keys sent before its first focus has reached
+        // the keyboard. Wait up to 5 s for the keyboard, then type anyway.
+        // `|| true`: grep exits 1 when the dump has no such line, and that
+        // must not fail the step.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            // The full dump is about 800 KB, so filter it on the device.
+            let state = self
+                .shell(&[
+                    "dumpsys",
+                    "input_method",
+                    "|",
+                    "grep",
+                    "-m",
+                    "1",
+                    "mInputShown=",
+                    "||",
+                    "true",
+                ])
+                .await?;
+            if input_shown(&state) {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
         // `input text` reads %s as a space.
         self.shell(&["input", "text", &text.replace(' ', "%s")])
             .await
@@ -713,7 +745,13 @@ pub(super) fn launcher(out: &str, package: &str) -> Result<String> {
     Ok(line.into())
 }
 
-/// UIAutomator nodes that carry a resource ID name or visible text.
+/// Whether `dumpsys input_method` says the soft keyboard is shown.
+pub(super) fn input_shown(dump: &str) -> bool {
+    dump.split_whitespace().any(|w| w == "mInputShown=true")
+}
+
+/// UIAutomator nodes that carry a resource ID name or visible text. Flutter
+/// leaves a text field's label only in `hint`.
 pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
     let text = std::str::from_utf8(xml).map_err(|_| Error::Invalid("UI hierarchy"))?;
     let opts = roxmltree::ParsingOptions {
@@ -734,15 +772,22 @@ pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
     for node in nodes {
         let attr = |k| node.attribute(k).filter(|v: &&str| !v.is_empty());
         let id = attr("resource-id").and_then(|r| Some(r.split_once(":id/")?.1.to_owned()));
-        let text = attr("text").or(attr("content-desc")).map(str::to_owned);
+        let text = attr("text").or(attr("content-desc")).or(attr("hint"));
+        let label = [attr("content-desc"), attr("hint")]
+            .into_iter()
+            .flatten()
+            .find(|l| Some(*l) != text);
         if id.is_none() && text.is_none() {
             continue;
         }
         let frame = bounds(node.attribute("bounds").unwrap_or_default())
             .ok_or(Error::Invalid("UI bounds"))?;
+        let class = node.attribute("class").unwrap_or_default();
         out.push(Element {
             id,
-            text,
+            text: text.map(str::to_owned),
+            label: label.map(str::to_owned),
+            editable: class.ends_with("EditText") || class.ends_with("AutoCompleteTextView"),
             enabled: node.attribute("enabled") == Some("true"),
             frame,
         });

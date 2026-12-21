@@ -85,12 +85,17 @@ pub(crate) struct Snapshot {
 }
 
 /// One accessibility node, normalized across platforms. `text` is the visible
-/// text: an Android node's text or content description, or an iOS element's
-/// value or label. Frames use the coordinates the platform's tap expects.
+/// text: an Android node's text, content description or hint, or an iOS
+/// element's value or label. `label` is the accessible name behind it when
+/// that differs, such as a text field's label once it holds a value. Frames
+/// use the coordinates the platform's tap expects.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Element {
     pub id: Option<String>,
     pub text: Option<String>,
+    pub label: Option<String>,
+    /// A text field. `type_text` and `clear_text` select among these only.
+    pub editable: bool,
     pub enabled: bool,
     pub frame: Frame,
 }
@@ -105,7 +110,15 @@ impl Frame {
     fn center(self) -> (f64, f64) {
         (self.x + self.width / 2.0, self.y + self.height / 2.0)
     }
+    /// Flutter reports an element outside its scroll view with an empty frame
+    /// at the origin, which is neither visible nor tappable.
+    pub fn has_area(self) -> bool {
+        self.width > 0.0 && self.height > 0.0
+    }
     pub fn contains_center(self, frame: Frame) -> bool {
+        if !frame.has_area() {
+            return false;
+        }
         let (x, y) = frame.center();
         (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
     }
@@ -128,7 +141,12 @@ impl Element {
     pub fn matches(&self, s: &Selector) -> bool {
         match (&s.id, &s.text) {
             (Some(id), _) => self.id.as_ref() == Some(id),
-            (_, Some(text)) => self.text.as_ref() == Some(text),
+            // Flutter and React Native merge a widget's texts into one
+            // multi-line label, so any single line matches too.
+            (_, Some(want)) => [&self.text, &self.label]
+                .into_iter()
+                .flatten()
+                .any(|t| t.lines().any(|line| line == want)),
             _ => false,
         }
     }

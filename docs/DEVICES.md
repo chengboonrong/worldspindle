@@ -77,8 +77,9 @@ actors:
 - `launch_app` starts the app fresh.
 - In the [scroll example](../examples/greeter/scenarios/scroll.yaml), `scroll_to` travels down through the content to row 40 and `swipe` moves the finger down to return toward the top.
 - `press_back` presses Android's back button. The [back example](../examples/greeter/scenarios/back.yaml) runs on the Android worlds only.
-- `tap`, `type_text`, `clear_text` and `wait_for_element` take `selector: {id: ...}` or `selector: {text: ...}`. An `id` is an Android resource ID name, such as `login` for `com.example.app:id/login`, or an iOS `accessibilityIdentifier`. A selector waits for exactly one match within `timeout_ms`, and several matches are an error.
-- `assert` with `source: "ui:<actor>"` and `query: elements` reads the live tree. Rows have `id`, `text`, `enabled` and `frame`.
+- `tap`, `type_text`, `clear_text` and `wait_for_element` take `selector: {id: ...}` or `selector: {text: ...}`. An `id` is an Android resource ID name, such as `login` for `com.example.app:id/login`, or an iOS `accessibilityIdentifier`. A selector waits for exactly one match within `timeout_ms`, and several matches are an error. Selector `text` also matches one line of a multi-line label, or a filled text field's label. `type_text` and `clear_text` pick among text fields only.
+- Flutter and React Native keep widget keys out of the accessibility tree. Select by text, or give the widget an identifier (Flutter `Semantics(identifier: ...)`, React Native `testID`).
+- `assert` with `source: "ui:<actor>"` and `query: elements` reads the live tree. Rows have `id`, `text`, `label`, `editable`, `enabled` and `frame`.
 - Typed text may use letters, digits, space and `_.,@-`. Selector `text` may hold any characters except control characters, such as `Don’t Allow`.
 
 List device types with `xcrun simctl list devicetypes` and runtimes with `xcrun simctl list runtimes`. Use a simulator build of your app (`-sdk iphonesimulator`), not a device build.
@@ -130,3 +131,5 @@ On Android the deny button's ID changes after a first refusal (`permission_deny_
 ## Limits
 
 Dialogs other than permission requests have no preset, so tap them by label. Android permissions are set and read for the default user; emulators with several users are untested. `press_back` is Android only; on iOS, tap the app's own back control with a selector. `clear_text` deletes the length the tree shows, so a field that shows less than it holds (a secure field, or text truncated for display) can keep characters. Visibility for `scroll_to` uses the whole screen frame, so an element under the status bar counts as visible. A `swipe` on a partly off-screen element uses its full frame, as `tap` uses its centre. Boots are sequential. Physical devices are out of scope.
+
+An open keyboard can cover the fields below the focused one, and a tap there lands on the keyboard. Worldspindle cannot see the keyboard's frame. Close it first, with `press_back` on Android or by tapping the keyboard's own key on iOS, or fill fields from the bottom up. A debug Flutter build that renders with Impeller (OpenGLES) never draws a frame on Simee's emulator GPU, and `launch_app` then fails with `launch not confirmed`. Turn Impeller off in the test build (`io.flutter.embedding.android.EnableImpeller` set to `false` in the manifest).

@@ -986,7 +986,7 @@ impl Ctx<'_> {
                 (Operation::PressBack, _, _) => device.press_back().await,
                 (Operation::Swipe, selector, Some(direction)) => {
                     let frame = match selector {
-                        Some(s) => find(&device, s).await?.frame,
+                        Some(s) => find_still(&device, s, false).await?.frame,
                         None => screen_snapshot(&device).await?.0,
                     };
                     let (from, to) = frame.swipe(direction);
@@ -996,17 +996,22 @@ impl Ctx<'_> {
                     scroll_to(&device, s, direction).await
                 }
                 (Operation::Tap | Operation::TypeText, Some(s), _) => {
-                    device.tap(find(&device, s).await?.center()).await?;
+                    let field = a.operation == Operation::TypeText;
+                    device
+                        .tap(find_still(&device, s, field).await?.center())
+                        .await?;
                     if let Some(text) = &a.text {
                         device.type_text(text).await?;
                     }
                     Ok(())
                 }
                 (Operation::ClearText, Some(s), _) => {
-                    device.tap(find(&device, s).await?.center()).await?;
+                    device
+                        .tap(find_still(&device, s, true).await?.center())
+                        .await?;
                     clear(&device, s).await
                 }
-                (Operation::WaitForElement, Some(s), _) => find(&device, s).await.map(drop),
+                (Operation::WaitForElement, Some(s), _) => find(&device, s, false).await.map(drop),
                 _ => unreachable!("validated UI action"),
             }
         };
@@ -1039,11 +1044,16 @@ impl Ctx<'_> {
     }
 }
 
+/// `fields` keeps only text fields, so a field and a heading that share a
+/// label are not ambiguous to `type_text` and `clear_text`.
 fn unique<'a>(
     elements: &'a [Element],
     selector: &Selector,
+    fields: bool,
 ) -> crate::device::Result<Option<&'a Element>> {
-    let mut matches = elements.iter().filter(|e| e.matches(selector));
+    let mut matches = elements
+        .iter()
+        .filter(|e| e.matches(selector) && (e.editable || !fields));
     let first = matches.next();
     match matches.count() {
         0 => Ok(first),
@@ -1052,12 +1062,36 @@ fn unique<'a>(
 }
 
 /// Polls until exactly one element matches. The caller's deadline bounds it.
-async fn find(device: &Device, selector: &Selector) -> crate::device::Result<Element> {
+async fn find(
+    device: &Device,
+    selector: &Selector,
+    fields: bool,
+) -> crate::device::Result<Element> {
     loop {
-        if let Some(e) = unique(&device.elements().await?, selector)? {
+        if let Some(e) = unique(&device.elements().await?, selector, fields)? {
             return Ok(e.clone());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Polls until the single match has the same, non-empty frame in two reads
+/// 250 ms apart.
+/// A tap during an animation can land where the element was, and Flutter
+/// ignores taps while a page transition runs.
+async fn find_still(
+    device: &Device,
+    selector: &Selector,
+    fields: bool,
+) -> crate::device::Result<Element> {
+    let mut last = find(device, selector, fields).await?;
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = find(device, selector, fields).await?;
+        if now.frame == last.frame && now.frame.has_area() {
+            return Ok(now);
+        }
+        last = now;
     }
 }
 
@@ -1081,10 +1115,10 @@ async fn settled_text(
     device: &Device,
     selector: &Selector,
 ) -> crate::device::Result<Option<String>> {
-    let mut last = find(device, selector).await?.text;
+    let mut last = find(device, selector, true).await?.text;
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let now = find(device, selector).await?.text;
+        let now = find(device, selector, true).await?.text;
         if now == last {
             return Ok(now);
         }
@@ -1117,7 +1151,7 @@ async fn scroll_to(
     let mut unchanged = false;
     loop {
         let (screen, snapshot) = screen_snapshot(device).await?;
-        if let Some(e) = unique(&snapshot.elements, selector)?
+        if let Some(e) = unique(&snapshot.elements, selector, false)?
             && screen.contains_center(e.frame)
         {
             return Ok(());
