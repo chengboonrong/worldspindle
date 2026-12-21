@@ -30,8 +30,20 @@ case "$*" in
  *) exit 11;;
 esac
 "#;
+/// `cp` writes the script, so this process never holds it open for writing:
+/// a child forked by another test thread would inherit that descriptor, and
+/// Linux then refuses to run the file ("Text file busy").
 fn executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
+    let source = path.with_extension("script");
+    fs::write(&source, script).unwrap();
+    assert!(
+        Command::new("cp")
+            .arg(&source)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 fn setup() -> (TempDir, Command) {

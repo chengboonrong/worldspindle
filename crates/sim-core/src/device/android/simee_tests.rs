@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::fs;
 
 const CLONE: &str = "simee clone golden clone --created-by worldspindle";
 const BOOT: &str = "simee boot clone --timeout 2";
@@ -108,8 +108,7 @@ impl Fixture {
         fs::write(dir.path().join("mode"), format!("{mode}\n")).unwrap();
         for tool in ["simee", "adb"] {
             let exe = dir.path().join(tool);
-            fs::write(&exe, TOOL).unwrap();
-            fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::write_executable(&exe, TOOL);
         }
         Self {
             dir,
@@ -474,12 +473,10 @@ async fn cancelled_sdk_teardown_still_confirms_disconnect() {
     let dir = f.dir.path();
     fs::write(dir.join("state"), "Booted\n").unwrap();
     let emulator = dir.join("emulator");
-    fs::write(
+    crate::write_executable(
         &emulator,
         "#!/bin/sh\nwhile [ ! -f \"${0%/*}/killed\" ]; do sleep 0.01; done\n",
-    )
-    .unwrap();
-    fs::set_permissions(&emulator, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let child = tokio::process::Command::new(&emulator)
         .kill_on_drop(true)
         .spawn()
