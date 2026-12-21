@@ -1,5 +1,7 @@
 //! The SDK boots an AVD read-only. Simee boots a disposable clone of a golden
 //! AVD. Once the serial is known both runners use the same ADB commands.
+#[cfg(test)]
+mod port_tests;
 #[cfg(all(test, unix))]
 mod simee_tests;
 
@@ -12,11 +14,12 @@ use serde_json::{Value, json};
 use sim_spec::{AndroidApp, AndroidRunner, Grant, Permission};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     net::TcpListener,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use tokio::{
@@ -41,7 +44,7 @@ pub(crate) struct App {
 }
 
 enum Instance {
-    Sdk(Child),
+    Sdk { child: Child, port: ReservedPort },
     Simee(Simee),
 }
 
@@ -78,10 +81,7 @@ impl App {
         simee: Option<PathBuf>,
     ) -> Result<(Self, Value)> {
         let (serial, instance) = match simee {
-            None => {
-                let (serial, child) = Self::start_sdk(&android, spec, log).await?;
-                (serial, Instance::Sdk(child))
-            }
+            None => Self::start_sdk(&android, spec, log).await?,
             Some(exe) => {
                 let clone = Simee {
                     exe,
@@ -114,17 +114,17 @@ impl App {
         android: &Android,
         spec: &AndroidApp,
         log: &Path,
-    ) -> Result<(String, Child)> {
+    ) -> Result<(String, Instance)> {
         let emulator = android.emulator().map_err(|_| Error::Missing("emulator"))?;
         let taken = android
             .serials(true)
             .await
             .map_err(adb_err("adb devices"))?;
         let port = free_port(&taken)?;
-        let serial = format!("emulator-{port}");
+        let serial = format!("emulator-{}", port.0);
         let mut command = android.command(&emulator);
         command
-            .args(["-avd", &spec.avd, "-port", &port.to_string()])
+            .args(["-avd", &spec.avd, "-port", &port.0.to_string()])
             .args(["-read-only", "-no-snapshot", "-no-boot-anim", "-no-audio"])
             .arg("-no-window")
             .stdin(Stdio::null())
@@ -134,7 +134,7 @@ impl App {
         let child = command
             .spawn()
             .map_err(|e| Error::Tool("start emulator", e.to_string()))?;
-        Ok((serial, child))
+        Ok((serial, Instance::Sdk { child, port }))
     }
 
     async fn prepare(
@@ -146,7 +146,7 @@ impl App {
     ) -> Result<(String, Value)> {
         let deadline = Instant::now() + Duration::from_millis(spec.boot_timeout_ms);
         loop {
-            if let Some(Instance::Sdk(child)) = self.instance.borrow_mut().as_mut()
+            if let Some(Instance::Sdk { child, .. }) = self.instance.borrow_mut().as_mut()
                 && let Ok(Some(status)) = child.try_wait()
             {
                 return Err(Error::Exited(status.code(), last_line(log)));
@@ -388,13 +388,20 @@ impl App {
 
     pub async fn shutdown(&self) -> Result<Value> {
         let instance = self.instance.borrow_mut().take();
-        let mut child = match instance {
-            None => return Ok(json!({"emulator":"not running"})),
-            Some(Instance::Simee(clone)) => {
-                return clone.shutdown(&self.android, Some(&self.serial)).await;
+        match instance {
+            None => Ok(json!({"emulator":"not running"})),
+            Some(Instance::Simee(clone)) => clone.shutdown(&self.android, Some(&self.serial)).await,
+            Some(Instance::Sdk { child, port }) => {
+                let result = self.stop_sdk(child).await;
+                if result.is_err() {
+                    port.quarantine();
+                }
+                result
             }
-            Some(Instance::Sdk(child)) => child,
-        };
+        }
+    }
+
+    async fn stop_sdk(&self, mut child: Child) -> Result<Value> {
         // An emulator that already exited may have lost its port to another
         // instance, which now owns the serial. Never send that one `emu kill`.
         if let Ok(Some(status)) = child.try_wait() {
@@ -653,19 +660,47 @@ fn last_line(path: &Path) -> String {
     line.unwrap_or("no output").chars().take(300).collect()
 }
 
-/// The first even console port whose console and ADB ports are both free and
-/// unknown to the ADB server.
-// ponytail: probe-then-release races another process binding the port before
-// the emulator does; the boot then fails rather than attaching to a stranger.
-fn free_port(taken: &[String]) -> Result<u16> {
-    (5554..=5680)
+struct ReservedPort(u16);
+
+fn reserved_ports() -> MutexGuard<'static, BTreeSet<u16>> {
+    static PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    PORTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Drop for ReservedPort {
+    fn drop(&mut self) {
+        reserved_ports().remove(&self.0);
+    }
+}
+
+impl ReservedPort {
+    fn quarantine(self) {
+        // An unconfirmed emulator could still bind later. Keep its number
+        // unavailable for this process's lifetime, even if ADB loses sight of it.
+        std::mem::forget(self);
+    }
+}
+
+/// Reserve before spawning: another SDK boot can see the same ADB list and
+/// probe both sockets before the first emulator binds. Other processes can
+/// still race us, so keep checking ADB and both ports.
+fn free_port(taken: &[String]) -> Result<ReservedPort> {
+    reserve_port(taken, |p| TcpListener::bind(("127.0.0.1", p)).is_ok())
+}
+
+fn reserve_port(taken: &[String], can_bind: impl Fn(u16) -> bool) -> Result<ReservedPort> {
+    let mut reserved = reserved_ports();
+    let port = (5554..=5680)
         .step_by(2)
-        .find(|p: &u16| {
-            !taken.contains(&format!("emulator-{p}"))
-                && TcpListener::bind(("127.0.0.1", *p)).is_ok()
-                && TcpListener::bind(("127.0.0.1", *p + 1)).is_ok()
+        .find(|&p| {
+            !reserved.contains(&p)
+                && !taken.contains(&format!("emulator-{p}"))
+                && can_bind(p)
+                && can_bind(p + 1)
         })
-        .ok_or(Error::NoPort)
+        .ok_or(Error::NoPort)?;
+    reserved.insert(port);
+    Ok(ReservedPort(port))
 }
 
 pub(super) fn permission_names(p: Permission) -> &'static [&'static str] {

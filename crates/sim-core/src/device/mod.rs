@@ -176,7 +176,7 @@ impl Device {
         let name = format!("worldspindle-{run}-{id}");
         match actor {
             #[cfg(test)]
-            Actor::AndroidApp(a) if a.avd.starts_with("fake") => fake::Fake::boot(a),
+            Actor::AndroidApp(a) if a.avd.starts_with("fake") => fake::Fake::boot(a, cancel).await,
             Actor::AndroidApp(a) => {
                 let (app, info) = android::App::boot(
                     a,

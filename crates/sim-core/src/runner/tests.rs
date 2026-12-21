@@ -732,15 +732,26 @@ async fn cancellation_stops_every_branch() {
 
 /// A world with one fake app actor `phone` and the given scenario steps.
 fn app_world(avd: &str, steps: &str) -> (TempDir, Package) {
+    app_world_with(&[("phone", avd)], steps)
+}
+fn app_world_with(apps: &[(&str, &str)], steps: &str) -> (TempDir, Package) {
     let tmp = tempfile::tempdir().unwrap();
+    let actors: String = apps
+        .iter()
+        .map(|(id, avd)| {
+            format!(
+                r#"
+  {id}:
+    adapter: android-app
+    config: {{avd: {avd}, apk: app.apk, package: dev.fake}}"#
+            )
+        })
+        .collect();
     let world = format!(
         r#"sws_version: "0.1.0"
 metadata: {{id: fake_app, name: Fake app, version: "0.1.0"}}
 world: {{seed: 1, clock: monotonic, isolation: local}}
-actors:
-  phone:
-    adapter: android-app
-    config: {{avd: {avd}, apk: app.apk, package: dev.fake}}
+actors:{actors}
 resources: {{}}
 scenarios: [case.yaml]
 "#
@@ -1215,6 +1226,191 @@ async fn ambiguous_selectors_are_errors_not_guesses() {
         3,
         "no tap after the ambiguous match: {log}"
     );
+}
+
+fn boot_world(phone: &str, tablet: &str, watch: &str) -> (TempDir, Package) {
+    app_world_with(
+        &[("phone", phone), ("tablet", tablet), ("watch", watch)],
+        GREET,
+    )
+}
+
+fn assert_released(rep: &Report, ids: &[&str]) {
+    assert_eq!(rep.cleanup.len(), ids.len());
+    for (record, id) in rep.cleanup.iter().zip(ids) {
+        assert_eq!(record["id"], *id);
+        assert_eq!(record["ok"], true);
+        assert_eq!(record["quarantined"], false);
+        assert!(record["device"]["log"].is_array());
+    }
+}
+
+#[tokio::test]
+async fn boots_overlap() {
+    // Same scenario with instant boots gives the step cost; three 300 ms boots
+    // then add about 300 ms when they overlap and 900 ms when they do not.
+    async fn timed(kind: &str) -> Duration {
+        let (_dir, p) = boot_world(kind, kind, kind);
+        let (_tmp, _tx, r) = setup(&p);
+        let start = std::time::Instant::now();
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+        start.elapsed()
+    }
+    let instant = timed("fake").await;
+    let slow = timed("fake-slow").await;
+    let boots = slow.saturating_sub(instant);
+    assert!(boots >= Duration::from_millis(250), "{boots:?}");
+    assert!(boots < Duration::from_millis(600), "{boots:?}");
+}
+
+#[tokio::test]
+async fn boots_record_actor_order_even_when_the_first_finishes_last() {
+    let (_dir, p) = boot_world("fake-slow", "fake", "fake");
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass);
+    let ev = events(&rep);
+    let ids: Vec<_> = ev
+        .iter()
+        .filter(|e| e["type"] == "provision.completed")
+        .map(|e| e["payload"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["phone", "tablet", "watch"]);
+    assert_released(&rep, &["watch", "tablet", "phone"]);
+}
+
+#[tokio::test]
+async fn boots_keep_both_successes_across_a_failure() {
+    let (_dir, p) = boot_world("fake-slow", "fake-slow-noboot", "fake-slow");
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(
+        rep.errors,
+        ["adapter: tablet: boot did not finish within boot_timeout_ms"]
+    );
+    assert!(rep.steps.is_empty());
+    assert_eq!(
+        rep.manifest["runtimes"],
+        json!({"phone":{"platform":"fake"},"watch":{"platform":"fake"}})
+    );
+    assert_released(&rep, &["watch", "phone"]);
+}
+
+#[tokio::test]
+async fn boots_journal_every_failure_and_report_the_first_actor() {
+    let (_dir, p) = boot_world("fake-slow-noboot", "fake-noboot", "fake");
+    let (_tmp, _tx, r) = setup(&p);
+    let start = Instant::now();
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(300));
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(
+        rep.errors,
+        ["adapter: phone: boot did not finish within boot_timeout_ms"]
+    );
+    let ev = events(&rep);
+    let failed: Vec<_> = ev
+        .iter()
+        .filter(|e| e["type"] == "provision.failed")
+        .map(|e| e["payload"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(failed, ["phone", "tablet"]);
+    assert_released(&rep, &["watch"]);
+}
+
+#[tokio::test]
+async fn boots_quarantine_a_leak_and_wait_for_slow_siblings() {
+    let (_dir, p) = boot_world("fake-slow", "fake-leak", "fake-slow");
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert_eq!(rep.cleanup[0]["id"], "tablet");
+    assert_eq!(rep.cleanup[0]["quarantined"], true);
+    assert_eq!(rep.cleanup[0]["error"], "delete: busy");
+    let ev = events(&rep);
+    let lifecycle: Vec<_> = ev[1..ev.len() - 1]
+        .iter()
+        .map(|e| {
+            (
+                e["type"].as_str().unwrap(),
+                e["payload"]["id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lifecycle,
+        [
+            ("provision.completed", "phone"),
+            ("cleanup.completed", "tablet"),
+            ("provision.failed", "tablet"),
+            ("provision.completed", "watch"),
+            ("cleanup.completed", "watch"),
+            ("cleanup.completed", "phone"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn boots_skip_every_actor_if_already_cancelled() {
+    let (_dir, p) = boot_world("fake", "fake-leak", "fake-slow");
+    let (_tmp, tx, r) = setup(&p);
+    tx.send(true).unwrap();
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Cancelled);
+    assert!(rep.cleanup.is_empty());
+    assert!(rep.steps.is_empty());
+    assert!(rep.manifest.get("runtimes").is_none());
+    assert_eq!(events(&rep).len(), 2);
+}
+
+#[tokio::test]
+async fn boots_release_successes_on_cancellation_and_never_hide_a_leak() {
+    for (kind, status) in [
+        ("fake-slow", Status::Cancelled),
+        ("fake-noboot", Status::Cancelled),
+        ("fake-leak", Status::Error),
+    ] {
+        let (_dir, p) = boot_world("fake-slow", kind, "fake");
+        let (_tmp, tx, r) = setup(&p);
+        // Cancel after the first poll, with the phone pending and watch ready.
+        let (rep, ()) = tokio::join!(biased;
+            r.drive(&p.scenarios[CASE]),
+            async { tx.send(true).unwrap() }
+        );
+        let rep = rep.unwrap();
+        assert_eq!(rep.status, status);
+        assert!(rep.steps.is_empty());
+        if status == Status::Error {
+            assert_eq!(rep.cleanup.len(), 2);
+            assert_eq!(rep.cleanup[0]["id"], "tablet");
+            assert_eq!(rep.cleanup[0]["quarantined"], true);
+            assert!(rep.errors[0].contains("tablet: cancelled; cleanup failed"));
+            assert_eq!(rep.cleanup[1]["id"], "watch");
+            assert_eq!(rep.cleanup[1]["ok"], true);
+        } else {
+            assert_released(&rep, &["watch"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn boots_release_every_success_even_if_journaling_fails() {
+    let (_dir, p) = boot_world("fake", "fake", "fake");
+    let (_tmp, _tx, r) = setup(&p);
+    Connection::open(r.report.directory.join("events.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_boot BEFORE INSERT ON events
+             WHEN json_extract(NEW.event, '$.type') = 'provision.completed'
+             BEGIN SELECT RAISE(ABORT, 'boot journal failure'); END;",
+        )
+        .unwrap();
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    assert!(rep.errors[0].contains("boot journal failure"));
+    assert_released(&rep, &["watch", "tablet", "phone"]);
 }
 
 #[tokio::test]

@@ -1,5 +1,7 @@
 //! An in-memory Greeter for runner tests. An `android-app` actor whose AVD name
-//! starts with `fake` boots one. `fake-noboot` fails to boot, `fake-twin` shows
+//! starts with `fake` boots one. `fake-slow` and `fake-slow-noboot` wait 300 ms
+//! before succeeding and failing respectively, unless cancelled.
+//! `fake-noboot` fails to boot, `fake-twin` shows
 //! two `greet` buttons, `fake-twin-field` two `name` fields, `fake-list` adds 30 scrollable rows,
 //! `fake-lag` shows half of the typed name in the next two reads,
 //! `fake-slide` moves `greet` into place over the first three reads after launch,
@@ -11,7 +13,8 @@
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
 use serde_json::{Value, json};
 use sim_spec::{Grant, Permission};
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{cell::RefCell, collections::BTreeMap, time::Duration};
+use tokio::sync::watch;
 
 /// A 1x1 PNG.
 pub(crate) const PNG: &[u8] = &[
@@ -66,8 +69,17 @@ fn byte(s: &str, i: usize) -> usize {
 }
 
 impl Fake {
-    pub fn boot(spec: &sim_spec::AndroidApp) -> Result<(super::Device, Value)> {
-        if spec.avd == "fake-noboot" {
+    pub async fn boot(
+        spec: &sim_spec::AndroidApp,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<(super::Device, Value)> {
+        if matches!(spec.avd.as_str(), "fake-slow" | "fake-slow-noboot") {
+            tokio::select! {
+                Ok(_) = cancel.wait_for(|c| *c) => return Err(Error::Cancelled),
+                () = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+        }
+        if matches!(spec.avd.as_str(), "fake-noboot" | "fake-slow-noboot") {
             return Err(Error::BootTimeout);
         }
         if spec.avd == "fake-leak" {

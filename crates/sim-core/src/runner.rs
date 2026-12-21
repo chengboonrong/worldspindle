@@ -32,7 +32,7 @@ struct Runner {
     active: Option<(String, ResourceId)>,
     cancel: watch::Receiver<bool>,
     queues: BTreeMap<ActorId, Mutex<()>>,
-    /// App actors boot in this order after the resources (ADR 0006).
+    /// Actor order for recording concurrent boots after resource provisioning.
     apps: Vec<(ActorId, Actor)>,
     root: PathBuf,
 }
@@ -252,7 +252,7 @@ impl Runner {
         Ok(self.report)
     }
     /// Keeps each device's final screen, UI tree and log unless the run was
-    /// cancelled, then shuts devices down in reverse boot order.
+    /// cancelled, then shuts devices down in reverse actor order.
     async fn release_devices(&mut self, devices: Devices) {
         for (id, device) in devices.iter().rev() {
             if !*self.cancel.borrow() {
@@ -449,7 +449,7 @@ struct Ctx<'a> {
     news: Arc<Notify>,
     /// One action at a time per actor, in arrival order.
     queues: BTreeMap<ActorId, Mutex<()>>,
-    /// Booted app devices, in boot order. Cloned out of the cell before use.
+    /// Booted app devices, in actor order. Cloned out of the cell before use.
     devices: RefCell<Devices>,
 }
 
@@ -469,6 +469,30 @@ struct Gate {
     broken: bool,
 }
 type Run<'f> = Pin<Box<dyn Future<Output = Result<(Status, bool)>> + 'f>>;
+type BootResult = crate::device::Result<(Device, Value)>;
+type Boot<'f> = Pin<Box<dyn Future<Output = BootResult> + 'f>>;
+
+/// Poll all unfinished boots on each wakeup (at most eight), keeping actor order.
+async fn join_boots(mut boots: Vec<Boot<'_>>) -> Vec<BootResult> {
+    let mut results: Vec<_> = boots.iter().map(|_| None).collect();
+    poll_fn(|cx| {
+        let mut status = Poll::Ready(());
+        for (boot, result) in boots.iter_mut().zip(&mut results) {
+            if result.is_none() {
+                match boot.as_mut().poll(cx) {
+                    Poll::Ready(value) => *result = Some(value),
+                    Poll::Pending => status = Poll::Pending,
+                }
+            }
+        }
+        status
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|r| r.expect("all boots finished"))
+        .collect()
+}
 
 impl Ctx<'_> {
     async fn schedule(&self, scenario: &Scenario) -> Result<Status> {
@@ -497,7 +521,7 @@ impl Ctx<'_> {
         Ok(status)
     }
 
-    /// Boots each app actor's device. A failed boot has already cleaned up.
+    /// Boots all apps together, then records their results in actor order.
     async fn boot(&self) -> Result<Status> {
         let (apps, root, cancel, run_id, dir) = {
             let run = self.run.borrow();
@@ -510,47 +534,60 @@ impl Ctx<'_> {
                 r.directory.clone(),
             )
         };
-        for (id, actor) in &apps {
-            if *cancel.borrow() {
-                return Ok(Status::Cancelled);
-            }
-            let booted = Device::boot(id, actor, &root, &run_id, &dir, cancel.clone()).await;
-            let mut run = self.run.borrow_mut();
-            match booted {
+        if *cancel.borrow() {
+            return Ok(Status::Cancelled);
+        }
+        let boots = apps
+            .iter()
+            .map(|(id, actor)| {
+                let boot = Device::boot(id, actor, &root, &run_id, &dir, cancel.clone());
+                Box::pin(boot) as Boot<'_>
+            })
+            .collect();
+        // ponytail: a failed boot leaves siblings running up to their own
+        // boot_timeout_ms. Add a boot-scoped cancel if that wait is too long.
+        let results = join_boots(boots).await;
+        let mut run = self.run.borrow_mut();
+        let mut first_error = None;
+        let mut leaked = false;
+        let mut cancelled = false;
+        // Even a journal error must not strand a later successful device.
+        let mut written = Ok(());
+        for ((id, _), booted) in apps.into_iter().zip(results) {
+            let (kind, record) = match booted {
                 Ok((device, info)) => {
-                    self.devices
-                        .borrow_mut()
-                        .push((id.clone(), Rc::new(device)));
                     run.report.manifest["runtimes"][&id.0] = info.clone();
                     let record = json!({"id":id,"runtime":info});
-                    (run.journal).append(
-                        Cause::default(),
-                        "provision.completed",
-                        "engine",
-                        record,
-                    )?;
+                    self.devices.borrow_mut().push((id, Rc::new(device)));
+                    ("provision.completed", record)
                 }
-                Err(DeviceError::Cancelled) => return Ok(Status::Cancelled),
+                Err(DeviceError::Cancelled) => {
+                    cancelled = true;
+                    continue;
+                }
                 Err(e) => {
-                    // A boot that could not clean up leaves a device behind.
-                    // That is quarantined and fails the run, even when cancelled.
                     if let DeviceError::Leaked { cleanup, .. } = &e {
+                        leaked = true;
                         let record = json!({"id":id,"ok":false,"quarantined":true,"error":cleanup});
                         run.report.cleanup.push(record.clone());
-                        (run.journal).append(
+                        written = written.and(run.journal.append(
                             Cause::default(),
                             "cleanup.completed",
                             "engine",
                             record,
-                        )?;
+                        ));
                     }
-                    let record = json!({"id":id,"error":e.to_string()});
-                    (run.journal).append(Cause::default(), "provision.failed", "engine", record)?;
-                    return Err(Error::Adapter(format!("{id}: {e}")));
+                    first_error.get_or_insert_with(|| Error::Adapter(format!("{id}: {e}")));
+                    ("provision.failed", json!({"id":id,"error":e.to_string()}))
                 }
-            }
+            };
+            written = written.and(run.journal.append(Cause::default(), kind, "engine", record));
         }
-        Ok(Status::Pass)
+        written?;
+        if !leaked && (cancelled || *cancel.borrow()) {
+            return Ok(Status::Cancelled);
+        }
+        first_error.map_or(Ok(Status::Pass), Err)
     }
     fn device(&self, id: &ActorId) -> Rc<Device> {
         let devices = self.devices.borrow();
