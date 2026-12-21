@@ -1,0 +1,29 @@
+sws_version: "0.1.0"
+metadata:
+  id: greeter_orders_android
+  name: Greeter orders on an Android emulator
+  version: "0.1.0"
+world:
+  seed: 7
+  clock: monotonic
+  isolation: local
+actors:
+  phone:
+    adapter: android-app
+    config:
+      # An existing AVD. It boots read-only, so it never changes on disk.
+      avd: worldspindle_phone
+      apk: apps/greeter.apk
+      package: dev.worldspindle.greeter
+resources:
+  # Start it first: GREETER_TOKEN=... python3 examples/greeter/backend.py
+  shop:
+    adapter: http-json
+    config:
+      port: 18473
+      headers: {Authorization: {secret_env: GREETER_TOKEN, prefix: "Bearer "}}
+      queries:
+        orders: {path: /orders, rows: orders}
+scenarios:
+  - scenarios/order.yaml
+  - scenarios/order_lost_negative.yaml

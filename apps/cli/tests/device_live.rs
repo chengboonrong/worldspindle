@@ -219,7 +219,13 @@ fn package(app_src: &str, app: &str) -> tempfile::TempDir {
         )
         .unwrap();
     }
-    for world in ["world-android.yaml", "world-ios.yaml", "world-both.yaml"] {
+    for world in [
+        "world-android.yaml",
+        "world-ios.yaml",
+        "world-both.yaml",
+        "world-orders-android.yaml",
+        "world-orders-ios.yaml",
+    ] {
         let mut text = fs::read_to_string(src.join(world)).unwrap();
         if env::var("WORLDSPINDLE_ANDROID_RUNNER").as_deref() == Ok("simee") {
             text = text.replace(
@@ -263,6 +269,7 @@ fn run(pkg: &Path, world: &str, scenario: &str) -> (i32, Value) {
         .args(["run", world, "--scenario", scenario, "--out"])
         .arg(&out)
         .current_dir(pkg)
+        .env("GREETER_TOKEN", TOKEN)
         .output()
         .expect("launch sim-cli");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -407,6 +414,74 @@ fn android_greeter_end_to_end() {
     assert_eq!(report["assertions"][0]["actual"], "Hello, Ada");
     check_released(&report);
     no_emulator_left(&report);
+}
+
+const TOKEN: &str = "greeter-live-token";
+
+/// `backend.py` on its fixed port, stopped when dropped.
+struct Shop(std::process::Child);
+impl Shop {
+    fn start() -> Self {
+        let mut child = Command::new("python3")
+            .arg(example().join("backend.py"))
+            .env("GREETER_TOKEN", TOKEN)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run python3");
+        let mut line = String::new();
+        let out = child.stdout.take().unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line).unwrap();
+        let shop = Self(child);
+        assert!(line.starts_with("listening"), "is port 18473 taken?");
+        shop
+    }
+}
+impl Drop for Shop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The app writes to the backend and the scenario reads what was stored.
+fn orders(pkg: &Path, world: &str, no_device_left: fn(&Value)) {
+    let _shop = Shop::start();
+    let (code, report) = run(pkg, world, "order");
+    assert_eq!(code, 0, "{}", summary(&report));
+    check_pass(&report, &["phone"]);
+    no_device_left(&report);
+    let row = serde_json::json!([{"customer": "Ada", "total_minor": 2450}]);
+    for assertion in report["assertions"].as_array().unwrap() {
+        assert_eq!(assertion["rows"], row);
+    }
+    for entry in fs::read_dir(report["directory"].as_str().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = fs::read(&path).unwrap();
+        let leaked = bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes());
+        assert!(!leaked, "{} holds the token", path.display());
+    }
+
+    let (code, report) = run(pkg, world, "order_lost_negative");
+    assert_eq!(code, 1, "{}", summary(&report));
+    assert_eq!(report["assertions"][0]["status"], "PASS", "the screen");
+    assert_eq!(report["assertions"][1]["status"], "FAIL", "the backend");
+    assert_eq!(report["assertions"][1]["actual"], 0);
+    check_released(&report);
+    no_device_left(&report);
+}
+
+#[test]
+#[ignore = "needs macOS, Xcode, idb and python3"]
+fn ios_orders_reach_the_backend() {
+    let pkg = package("ios", "Greeter.app");
+    orders(pkg.path(), "world-orders-ios.yaml", no_simulator_left);
+}
+
+#[test]
+#[ignore = "needs ANDROID_HOME, an AVD, hardware acceleration and python3"]
+fn android_orders_reach_the_backend() {
+    let pkg = package("android", "greeter.apk");
+    orders(pkg.path(), "world-orders-android.yaml", no_emulator_left);
 }
 
 fn no_emulator_left(report: &Value) {

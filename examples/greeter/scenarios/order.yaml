@@ -1,0 +1,18 @@
+sws_version: "0.1.0"
+id: order
+variables:
+  customer: Ada
+steps:
+  - id: launch
+    action: {actor: phone, operation: launch_app, timeout_ms: 60000}
+  - id: type_name
+    action: {actor: phone, operation: type_text, selector: {id: name}, text: $customer, timeout_ms: 20000}
+  - id: press_send
+    action: {actor: phone, operation: tap, selector: {id: send}, timeout_ms: 20000}
+  - id: wait_received
+    action: {actor: phone, operation: wait_for_element, selector: {text: "Order received"}, timeout_ms: 20000}
+  # The app only knows the order was accepted. Ask the backend what it stored.
+  - id: one_order
+    assert: {source: "resource:shop", query: orders, filter: {customer: $customer}, operator: count_equals, expected: 1, timeout_ms: 10000}
+  - id: right_total
+    assert: {source: "resource:shop", query: orders, filter: {customer: $customer}, field: total_minor, operator: equals, expected: 2450}

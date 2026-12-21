@@ -27,6 +27,8 @@ In a scenario, after the app shows its result:
   assert: {source: "resource:shop", query: orders, filter: {customer: $customer}, field: total_minor, operator: equals, expected: 2450}
 ```
 
+The [Greeter orders example](DEVICES.md#run-the-example) runs this on both platforms, with a backend that loses an order the app reported as received.
+
 - **Local only.** Requests are plain HTTP GETs to `127.0.0.1` or `::1`. There is no way to name another host, and redirects are errors. Run the backend on the test machine, such as a local Supabase or a container in the CI job. Never forward the port to production. The app itself reaches the same backend at `127.0.0.1` from an iOS simulator and `10.0.2.2` from an Android emulator.
 - **Rows.** `rows` is the dotted path to the array in the reply. Without it, the whole reply must be an array. `filter` and `field` take dotted paths too, such as `customer.name`.
 - **Amounts.** `expected` is an integer, string or boolean. A whole decimal such as `2450.00` equals `2450`, but `24.5` can never match, so return minor units.
