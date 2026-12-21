@@ -15,7 +15,7 @@ Flutter keeps widget `Key`s out of the tree, so `id` selectors cannot reach the 
 - Selector `text` matches the element's text or label, whole or as one line. A part of a line never matches.
 - An element carries `editable`: iOS `TextField`, `SecureTextField`, `SearchField` and `TextView`, Android classes ending in `EditText` or `AutoCompleteTextView`. `type_text` and `clear_text` consider only these.
 - Taps and swipes on an element wait until its frame is non-empty and the same in two reads 250 ms apart. An empty frame is never visible to `scroll_to`.
-- On Android, `type_text` waits up to 5 s for `dumpsys input_method` to report `mInputShown=true` before it types, then types anyway.
+- On Android, `type_text` waits up to 5 s for `dumpsys input_method` to report `mInputShown=true` before it types, then types anyway. The step's `timeout_ms` still bounds the wait, so a step needs more than 5 s for the fallback to be reached.
 
 ## Consequences
 - Scenarios for Flutter and React Native apps can select by visible text without the app adding identifiers. A short line such as `Save` can now match more elements than before, which is an error, as any ambiguity is.

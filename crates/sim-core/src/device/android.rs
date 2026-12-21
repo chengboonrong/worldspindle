@@ -350,6 +350,8 @@ impl App {
     pub async fn type_text(&self, text: &str) -> Result<()> {
         // A Flutter field drops keys sent before its first focus has reached
         // the keyboard. Wait up to 5 s for the keyboard, then type anyway.
+        // `|| true`: grep exits 1 when the dump has no such line, and that
+        // must not fail the step.
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             // The full dump is about 800 KB, so filter it on the device.
@@ -362,6 +364,8 @@ impl App {
                     "-m",
                     "1",
                     "mInputShown=",
+                    "||",
+                    "true",
                 ])
                 .await?;
             if input_shown(&state) {
