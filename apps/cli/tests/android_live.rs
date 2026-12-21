@@ -94,6 +94,22 @@ fn check_files(out: &Path, record: &Value, names: &[&str]) -> PathBuf {
     dir
 }
 
+/// The app named by a focused "Application Not Responding" dialog. On a
+/// cold AVD the launcher can hang long enough to raise one, and the dialog
+/// then keeps focus over Settings however often Settings is relaunched.
+fn anr_package(windows: &str) -> Option<&str> {
+    windows.lines().find_map(|line| {
+        let rest = line
+            .trim_start()
+            .strip_prefix("mCurrentFocus=Window{")?
+            .split_once("Application Not Responding: ")?
+            .1;
+        // The title names the process; `pkg:name` runs in package `pkg`.
+        let process = rest.split(|c: char| c == '}' || c.is_whitespace()).next()?;
+        Some(process.split(':').next()?).filter(|p| !p.is_empty())
+    })
+}
+
 fn settings_focused(windows: &str) -> bool {
     windows.lines().any(|line| {
         let line = line.trim_start();
@@ -114,26 +130,53 @@ fn focus_requires_the_current_settings_window() {
         "mCurrentFocus=Window{abc u0 com.android.systemui/.Dialog}\nmLastFocus=Window{abc u0 com.android.settings/.Settings}",
     ] {
         assert!(!settings_focused(other));
+        assert_eq!(anr_package(other), None);
+    }
+    assert_eq!(
+        anr_package(
+            "  mCurrentFocus=Window{9f2 u0 Application Not Responding: com.google.android.apps.nexuslauncher}"
+        ),
+        Some("com.google.android.apps.nexuslauncher")
+    );
+    assert_eq!(
+        anr_package("mCurrentFocus=Window{9f2 u0 Application Not Responding: com.x:remote}"),
+        Some("com.x")
+    );
+    for none in [
+        "mFocusedApp=Window{9f2 u0 Application Not Responding: x}",
+        "mCurrentFocus=Window{9f2 u0 Application Not Responding: }",
+    ] {
+        assert_eq!(anr_package(none), None);
     }
 }
 
 // A cold AVD may replace the foreground window while accessibility starts.
 // Require four consecutive focus samples before the first UIAutomator dump.
 // Avoid logging window contents. A capture error still fails immediately.
-fn wait_for_settings(target: &str) -> bool {
+enum Focus {
+    Settings,
+    NotResponding(String),
+    Unstable,
+}
+
+fn wait_for_settings(target: &str) -> Focus {
     let mut consecutive = 0;
     for _ in 0..10 {
-        if settings_focused(&adb(target, &["shell", "dumpsys", "window"])) {
+        let windows = adb(target, &["shell", "dumpsys", "window"]);
+        if let Some(package) = anr_package(&windows) {
+            return Focus::NotResponding(package.to_owned());
+        }
+        if settings_focused(&windows) {
             consecutive += 1;
             if consecutive == 4 {
-                return true;
+                return Focus::Settings;
             }
         } else {
             consecutive = 0;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
-    false
+    Focus::Unstable
 }
 
 fn capture_settings(target: &str, out: &Path, before: &[String]) -> PathBuf {
@@ -152,9 +195,18 @@ fn capture_settings(target: &str, out: &Path, before: &[String]) -> PathBuf {
             ],
         );
         assert!(launch.contains("Status: ok"), "Settings did not open");
-        if !wait_for_settings(target) {
-            eprintln!("Settings focus not stable on attempt {attempt}");
-            continue;
+        match wait_for_settings(target) {
+            Focus::Settings => {}
+            Focus::NotResponding(package) => {
+                // The dialog closes when the hung process dies.
+                eprintln!("{package} not responding on attempt {attempt}; stopping it");
+                adb(target, &["shell", "am", "force-stop", &package]);
+                continue;
+            }
+            Focus::Unstable => {
+                eprintln!("Settings focus not stable on attempt {attempt}");
+                continue;
+            }
         }
         let pid = adb(target, &["shell", "pidof", "com.android.settings"]);
         let pid = pid
