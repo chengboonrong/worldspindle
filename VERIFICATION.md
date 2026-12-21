@@ -349,7 +349,7 @@ The failures in the first pass, and what they were:
 
 Not covered: physical devices, Godot or other games without accessibility elements, and hosts other than macOS on Apple Silicon.
 
-### MVP · Boot cancel and port split
+# MVP · Boot cancel and port split · 22 December 2026
 
 A boot that fails now cancels its sibling boots, and SDK emulators (console ports 5554 to 5616) and Simee clones (`SIMEE_EMU_PORTS=5618-5680`) use separate ranges. Codex (`gpt-6.3-astra`) implemented both slices at the owner's request; Claude merged, reviewed and verified them.
 
