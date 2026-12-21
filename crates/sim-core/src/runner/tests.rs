@@ -34,6 +34,7 @@ fn assertion(id: &str, field: &str, expected: Value) -> Step {
     Step {
         id: CommandId(id.into()),
         primitive: Primitive::Assert(Assertion {
+            timeout_ms: None,
             source: "journal".into(),
             query: None,
             field: Some(field.into()),
@@ -1896,4 +1897,145 @@ async fn journal_assertions_and_waits_match_secrets_through_the_mask() {
         rep.errors,
         rep.assertions
     );
+}
+
+/// A world whose `shop` resource reads from a server that answers the nth
+/// request with the nth reply, then repeats the last. `None` never answers.
+async fn backend_world(replies: Vec<Option<&'static str>>, assert: &str) -> (TempDir, Package) {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut held = vec![];
+        let mut replies = replies.into_iter().peekable();
+        loop {
+            let (mut s, _) = server.accept().await.unwrap();
+            let _ = s.read(&mut [0; 2048]).await;
+            let reply = *replies.peek().unwrap();
+            if replies.len() > 1 {
+                replies.next();
+            }
+            match reply {
+                Some(body) => {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    let _ = s.write_all((head + body).as_bytes()).await;
+                }
+                None => held.push(s),
+            }
+        }
+    });
+    let (dir, _) = app_world("fake", GREET);
+    let world = dir.path().join("world.yaml");
+    let shop = format!(
+        "resources: {{shop: {{adapter: http-json, config: {{port: {port}, queries: {{orders: {{path: /orders}}}}}}}}}}"
+    );
+    let text = fs::read_to_string(&world).unwrap();
+    fs::write(&world, text.replace("resources: {}", &shop)).unwrap();
+    let case = format!(
+        "sws_version: \"0.1.0\"\nid: {CASE}\nsteps:\n  - {{id: order, assert: {{source: \"resource:shop\", query: orders, {assert}}}}}\n  - {{id: after, assert: {{source: journal, filter: {{type: none}}, operator: count_equals, expected: 0}}}}\n"
+    );
+    fs::write(dir.path().join("case.yaml"), case).unwrap();
+    let p = load(world).unwrap();
+    (dir, p)
+}
+const PAID: &str = "filter: {name: Ada}, field: total.minor, operator: equals, expected: 2450";
+
+#[tokio::test]
+async fn a_backend_assertion_waits_for_the_row_and_masks_what_it_records() {
+    let row = r#"[{"name":"Bob","total":{"minor":1}},{"name":"Ada","total":{"minor":2450},"token":"tok-\"99\""}]"#;
+    let (_dir, mut p) = backend_world(vec![Some("[]"), Some("[]"), Some(row)], PAID).await;
+    p.scenarios.get_mut(CASE).unwrap().secrets = vec!["tok-\"99\"".into()];
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    let order = &rep.assertions[0];
+    assert_eq!(order["actual"], 2450);
+    assert_eq!((&order["matches"], &order["read"]), (&json!(1), &json!(2)));
+    let kept = json!([{"name":"Ada","total":{"minor":2450},"token":"[secret:1]"}]);
+    assert_eq!(order["rows"], kept);
+    for entry in fs::read_dir(&rep.directory).unwrap() {
+        let path = entry.unwrap().path();
+        let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+        assert!(!text.contains("tok-"), "{}", path.display());
+    }
+    assert_eq!(rep.manifest["adapters"]["shop"]["fidelity"], "real-runtime");
+}
+
+#[tokio::test]
+async fn a_backend_that_disagrees_fails_and_one_without_the_row_never_passes() {
+    let wrong = r#"[{"name":"Ada","total":{"minor":4900}}]"#;
+    let two = r#"[{"name":"Ada"},{"name":"Ada"}]"#;
+    let once = "filter: {name: Ada}, operator: count_equals, expected: 1, timeout_ms: 300";
+    let soon = format!("{PAID}, timeout_ms: 300");
+    for (body, assert, status, ran) in [
+        (wrong, soon.as_str(), Status::Fail, 2),
+        (two, once, Status::Fail, 2),
+        ("[]", soon.as_str(), Status::Inconclusive, 1),
+    ] {
+        let (_dir, p) = backend_world(vec![Some(body)], assert).await;
+        let (_tmp, _tx, r) = setup(&p);
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.status, status, "{body} {:?}", rep.errors);
+        assert_eq!(rep.steps.len(), ran, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_backend_row_is_read_only_where_the_key_says() {
+    // Journal events are also searched in their payload. A backend row is not.
+    let row = r#"[{"id":1,"payload":{"status":"paid"}}]"#;
+    for (key, status) in [("status", Status::Fail), ("payload.status", Status::Pass)] {
+        let once =
+            format!("filter: {{{key}: paid}}, operator: count_equals, expected: 1, timeout_ms: 1");
+        let (_dir, p) = backend_world(vec![Some(row)], &once).await;
+        let (_tmp, _tx, r) = setup(&p);
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.status, status, "{key} {:?}", rep.errors);
+    }
+}
+
+#[tokio::test]
+async fn a_secret_returned_as_a_number_is_masked() {
+    let row = r#"[{"name":"Ada","pin":482915}]"#;
+    let pin = "filter: {name: Ada}, field: pin, operator: equals, expected: 1, timeout_ms: 1";
+    let (_dir, mut p) = backend_world(vec![Some(row)], pin).await;
+    p.scenarios.get_mut(CASE).unwrap().secrets = vec!["482915".into()];
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.assertions[0]["actual"], "[secret:1]");
+    for entry in fs::read_dir(&rep.directory).unwrap() {
+        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("482915"));
+    }
+}
+
+#[tokio::test]
+async fn a_backend_is_read_once_more_when_the_time_is_up() {
+    let paid = r#"[{"name":"Ada","total":{"minor":2450}}]"#;
+    let short = format!("{PAID}, timeout_ms: 100");
+    let (_dir, p) = backend_world(vec![Some("[]"), Some(paid)], &short).await;
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+}
+
+#[tokio::test]
+async fn an_unreadable_backend_is_an_error_and_a_silent_one_times_out() {
+    let soon = format!("{PAID}, timeout_ms: 300");
+    let (_dir, p) = backend_world(vec![Some("sorry, Ada")], &soon).await;
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Error);
+    let errors = rep.errors.join("\n");
+    assert!(
+        errors.contains("resource:shop: query orders: the reply is not JSON"),
+        "{errors}"
+    );
+    assert!(!errors.contains("sorry"), "{errors}");
+    assert!(rep.assertions.is_empty(), "no evidence was read");
+
+    let (_dir, p) = backend_world(vec![None], &soon).await;
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Timeout, "{:?}", rep.errors);
 }

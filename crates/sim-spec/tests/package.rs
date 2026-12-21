@@ -842,3 +842,64 @@ fn secret_variables_read_the_environment_and_reject_bad_shapes() {
         assert!(app_package(APP_WORLD, &case).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn http_json_reads_named_queries_on_this_host_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let load = |config: &str, assert: &str| {
+        let world = format!(
+            "sws_version: \"0.1.0\"\nmetadata: {{id: w, name: W, version: \"1\"}}\nworld: {{seed: 1, clock: monotonic, isolation: local}}\nactors: {{till: {{adapter: synthetic-cashier, config: {{payment_resource: pay, printer_resource: ink}}}}}}\nresources:\n  pay: {{adapter: payment-sandbox, config: {{currency: MYR}}}}\n  ink: {{adapter: synthetic-printer, config: {{encoding: escpos}}}}\n  shop: {{adapter: http-json, config: {{{config}}}}}\nscenarios: [case.yaml]\n"
+        );
+        fs::write(tmp.path().join("world.yaml"), world).unwrap();
+        let case = format!(
+            "sws_version: \"0.1.0\"\nid: c\nsteps:\n  - {{id: a, assert: {{{assert}, operator: count_equals, expected: 1}}}}\n"
+        );
+        fs::write(tmp.path().join("case.yaml"), case).unwrap();
+        sim_spec::load(tmp.path().join("world.yaml"))
+    };
+    let queries = "queries: {orders: {path: \"/rest/v1/orders?select=*\", rows: data.items}}";
+    let good = format!("port: 54321, {queries}");
+    let orders = "source: \"resource:shop\", query: orders, timeout_ms: 5000";
+    // HOME is set wherever the tests run.
+    let secret = format!(
+        "port: 1, headers: {{Accept: application/json, Authorization: {{secret_env: HOME, prefix: \"Bearer \"}}}}, {queries}"
+    );
+    let home = std::env::var("HOME").unwrap();
+    let p = load(&secret, orders).unwrap();
+    let sent = p.headers.values().next().unwrap();
+    assert!(sent.contains(&("Authorization".into(), format!("Bearer {home}"))));
+    assert_eq!(p.scenarios["c"].secrets, std::slice::from_ref(&home));
+    let world = serde_json::to_string(&p.world).unwrap();
+    assert!(
+        !world.contains(&home),
+        "the manifest names the variable only"
+    );
+    load(&good, orders).unwrap();
+
+    for config in [
+        format!("host: example.com, {good}"),
+        format!("url: \"https://example.com\", {good}"),
+        format!("port: 0, {queries}"),
+        "port: 80, queries: {}".into(),
+        "port: 80, queries: {orders: {path: \"http://example.com/\"}}".into(),
+        "port: 80, queries: {orders: {path: \"/a b\"}}".into(),
+        "port: 80, queries: {orders: {path: \"/a\\r\\nX: y\"}}".into(),
+        "port: 80, queries: {orders: {path: /a, method: POST}}".into(),
+        format!("headers: {{Host: example.com}}, {good}"),
+        format!("headers: {{transfer-encoding: chunked}}, {good}"),
+        format!("headers: {{A: \"b\\r\\nC: d\"}}, {good}"),
+        format!("headers: {{A: {{secret_env: WS_TEST_NOT_SET}}}}, {good}"),
+    ] {
+        assert!(load(&config, orders).is_err(), "{config}");
+    }
+    for assert in [
+        "source: \"resource:shop\", query: refunds",
+        "source: \"resource:shop\"",
+        "source: \"resource:shop\", query: orders, timeout_ms: 0",
+        "source: \"resource:shop\", query: orders, timeout_ms: 60001",
+        "source: \"resource:pay\", query: captures, timeout_ms: 5000",
+        "source: journal, timeout_ms: 5000",
+    ] {
+        assert!(load(&good, assert).is_err(), "{assert}");
+    }
+}

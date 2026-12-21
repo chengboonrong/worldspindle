@@ -156,11 +156,14 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
             return Err(SpecError::Unsupported(cap.clone()));
         }
     }
+    let (headers, header_secrets) = headers(&world, |k| std::env::var(k).ok())?;
     let mut scenarios = BTreeMap::new();
     for name in &world.scenarios {
         let file = package_file(root, name, ".yaml")?;
         let raw = read(&file, &scenario_schema, &mut hashes, name)?;
-        let case = parse_scenario(name, raw, &world)?;
+        let mut case = parse_scenario(name, raw, &world)?;
+        case.secrets.extend(header_secrets.iter().cloned());
+        longest_first(&mut case.secrets);
         if scenarios.insert(case.id.clone(), case).is_some() {
             return Err(invalid(name, "duplicate scenario ID"));
         }
@@ -169,6 +172,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
         world,
         scenarios,
         hashes,
+        headers,
         root: root.to_owned(),
     })
 }
@@ -292,24 +296,70 @@ fn secrets(
             continue;
         };
         let path = format!("{name}.variables.{k}");
-        let secret = env(var)
-            .ok_or_else(|| invalid(&path, format!("environment variable {var} is not set")))?;
-        if secret.chars().any(char::is_control) {
-            // A pasted trailing newline would be typed as Return and never masked.
-            return Err(invalid(&path, format!("{var} holds a control character")));
-        }
-        if secret.chars().count() < MIN_SECRET {
-            return Err(invalid(
-                &path,
-                format!("{var} is shorter than {MIN_SECRET} characters"),
-            ));
-        }
+        let secret = secret(&path, var, &env)?;
         *value = Value::String(secret.clone());
         found.push(secret);
     }
-    found.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-    found.dedup();
+    longest_first(&mut found);
     Ok(found)
+}
+
+fn longest_first(secrets: &mut Vec<String>) {
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    secrets.dedup();
+}
+
+/// The environment's value for a secret, if it is one the evidence can mask.
+fn secret(path: &str, var: &str, env: impl Fn(&str) -> Option<String>) -> Result<String> {
+    let secret =
+        env(var).ok_or_else(|| invalid(path, format!("environment variable {var} is not set")))?;
+    if secret.chars().any(char::is_control) {
+        // A pasted trailing newline would be typed as Return and never masked.
+        return Err(invalid(path, format!("{var} holds a control character")));
+    }
+    if secret.chars().count() < MIN_SECRET {
+        return Err(invalid(
+            path,
+            format!("{var} is shorter than {MIN_SECRET} characters"),
+        ));
+    }
+    Ok(secret)
+}
+
+type Headers = BTreeMap<ResourceId, Vec<(String, String)>>;
+/// Each backend's request headers, and the secrets among them. The schema has
+/// checked names, plain values and prefixes.
+fn headers(world: &World, env: impl Fn(&str) -> Option<String>) -> Result<(Headers, Vec<String>)> {
+    let (mut all, mut secrets) = (Headers::new(), vec![]);
+    for (id, resource) in &world.resources {
+        let Resource::HttpJson(backend) = resource else {
+            continue;
+        };
+        let mut sent = vec![];
+        for (name, header) in &backend.headers {
+            let path = format!("resources.{id}.config.headers.{name}");
+            // The client sets these; a second one could change what is asked.
+            if ["host", "connection", "content-length", "transfer-encoding"]
+                .contains(&name.to_ascii_lowercase().as_str())
+            {
+                return Err(invalid(&path, "this header is set by the client"));
+            }
+            let value = match header {
+                Header::Plain(v) => v.clone(),
+                Header::Secret { secret_env, prefix } => {
+                    let value = secret(&path, secret_env, &env)?;
+                    if !value.is_ascii() {
+                        return Err(invalid(&path, format!("{secret_env} is not ASCII")));
+                    }
+                    secrets.push(value.clone());
+                    format!("{prefix}{value}")
+                }
+            };
+            sent.push((name.clone(), value));
+        }
+        all.insert(id.clone(), sent);
+    }
+    Ok((all, secrets))
 }
 
 fn parse_scenario(name: &str, mut v: Value, w: &World) -> Result<Scenario> {
@@ -609,6 +659,7 @@ impl Parser<'_> {
                     _ if ui.is_some() => ui == Some(true),
                     Some(key) => {
                         match (w.resources.get(&ResourceId(key.into())), a.query.as_deref()) {
+                            (Some(Resource::HttpJson(b)), Some(q)) => b.queries.contains_key(q),
                             (Some(r), Some("captures")) => r.is_payment(),
                             (Some(r), Some("receipts")) => r.is_printer(),
                             _ => false,
@@ -619,6 +670,13 @@ impl Parser<'_> {
                 check(
                     source && valid_filter(&a.filter),
                     "invalid assertion source, query or filter",
+                )?;
+                let backend = (a.source.strip_prefix("resource:"))
+                    .and_then(|key| w.resources.get(&ResourceId(key.into())))
+                    .is_some_and(|r| matches!(r, Resource::HttpJson(_)));
+                check(
+                    (a.timeout_ms).is_none_or(|ms| backend && (1..=60000).contains(&ms)),
+                    "assert.timeout_ms is for http-json resources, 1..60000",
                 )?;
                 let field = a.field.as_deref().is_some_and(token);
                 check(
@@ -650,8 +708,7 @@ pub fn token(s: &str) -> bool {
 fn selector_text(s: &str) -> bool {
     (1..=128).contains(&s.len()) && !s.chars().any(char::is_control)
 }
-/// Text a scenario may type. The alphabet stays safe in the device shell that
-/// `adb shell input text` runs through.
+/// Text a scenario may type.
 /// Printable ASCII and `\n`, which types Return. The Android driver quotes
 /// each line for the device shell. Android sends lines on their own, so no
 /// line may start with a dash, which `input` or `idb` would read as an

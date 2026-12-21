@@ -317,6 +317,93 @@
               "adapter",
               "config"
             ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "adapter": {
+                "const": "http-json"
+              },
+              "config": {
+                "type": "object",
+                "properties": {
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "headers": {
+                    "type": "object",
+                    "maxProperties": 16,
+                    "propertyNames": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9-]{1,64}$"
+                    },
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^[!-~]([ -~]{0,255}[!-~])?$"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "secret_env": {
+                              "type": "string",
+                              "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"
+                            },
+                            "prefix": {
+                              "type": "string",
+                              "pattern": "^[ -~]{0,32}$"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "required": [
+                            "secret_env"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "queries": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "maxProperties": 16,
+                    "propertyNames": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$"
+                    },
+                    "additionalProperties": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string",
+                          "pattern": "^/[!\"$-~]{0,1023}$"
+                        },
+                        "rows": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "path"
+                      ]
+                    }
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "port",
+                  "queries"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "adapter",
+              "config"
+            ]
           }
         ]
       }

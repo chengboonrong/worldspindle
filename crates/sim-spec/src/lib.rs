@@ -24,6 +24,7 @@ pub const CAPABILITIES: &[&str] = &[
     "captures",
     "receipts",
     "drop_response",
+    "rows",
 ];
 
 #[derive(Debug)]
@@ -31,6 +32,8 @@ pub struct Package {
     pub world: World,
     pub scenarios: BTreeMap<String, Scenario>,
     pub hashes: BTreeMap<String, String>,
+    /// Request headers of each `http-json` resource, secrets resolved.
+    pub headers: BTreeMap<ResourceId, Vec<(String, String)>>,
     /// The directory holding the world file. App paths resolve against it.
     pub root: PathBuf,
 }
@@ -119,12 +122,51 @@ pub struct Links {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "adapter", content = "config", rename_all = "kebab-case")]
 pub enum Resource {
-    PaymentSandbox { currency: String },
-    SyntheticPrinter { encoding: String },
+    PaymentSandbox {
+        currency: String,
+    },
+    SyntheticPrinter {
+        encoding: String,
+    },
     // Loopback protocol resources (ADR 0004).
-    HttpPaymentSandbox { currency: String },
+    HttpPaymentSandbox {
+        currency: String,
+    },
     EscposTcpPrinter {},
-    TcpFaultProxy { upstream: ResourceId },
+    TcpFaultProxy {
+        upstream: ResourceId,
+    },
+    /// A backend already running on this host, read but never written (ADR 0011).
+    HttpJson(HttpJson),
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpJson {
+    /// On the loopback interface; no other host can be named.
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, Header>,
+    pub queries: BTreeMap<String, Query>,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Header {
+    Plain(String),
+    Secret {
+        secret_env: String,
+        /// Sent before the secret, such as `Bearer `.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        prefix: String,
+    },
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Query {
+    /// Path and query string of the GET request.
+    pub path: String,
+    /// Dotted path to the array of rows. The whole body if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<String>,
 }
 impl Resource {
     pub fn is_payment(&self) -> bool {
@@ -153,7 +195,7 @@ impl Resource {
 pub struct Scenario {
     pub id: String,
     pub steps: Vec<Step>,
-    /// Values of `{secret_env: NAME}` variables, longest first. The runner
+    /// Values of `{secret_env: NAME}` variables and headers, longest first. The runner
     /// masks them in everything it writes.
     pub secrets: Vec<String>,
 }
@@ -360,6 +402,10 @@ pub struct Assertion {
     pub field: Option<String>,
     pub operator: Operator,
     pub expected: Value,
+    /// `http-json` sources only: read again until the assertion passes or
+    /// this time is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 #[derive(Debug, Deserialize, Serialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
