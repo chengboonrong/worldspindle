@@ -418,7 +418,7 @@ impl App {
 
     pub async fn shutdown(&self) -> Result<Value> {
         let instance = self.instance.borrow_mut().take();
-        let mut info = match instance {
+        match instance {
             None => Ok(json!({"emulator":"not running"})),
             Some(Instance::Simee(clone)) => clone.shutdown(&self.android, Some(&self.serial)).await,
             Some(Instance::Sdk { child, port }) => {
@@ -428,12 +428,11 @@ impl App {
                 }
                 result
             }
-        }?;
-        let retries = self.retries.take();
-        if !retries.is_empty() {
-            info["screen_read_retries"] = json!(retries);
         }
-        Ok(info)
+    }
+
+    pub fn read_retries(&self) -> Vec<String> {
+        self.retries.borrow().clone()
     }
 
     async fn stop_sdk(&self, mut child: Child) -> Result<Value> {

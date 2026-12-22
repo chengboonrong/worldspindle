@@ -98,7 +98,7 @@ List device types with `xcrun simctl list devicetypes` and runtimes with `xcrun 
 
 Each run directory keeps `<actor>-screen.png`, `<actor>-ui.json` and `<actor>-device.log` from just before teardown. On Android the log is `logcat` for the whole device, cleared once boot completes, at most the last 6,000 lines of each buffer (main, system and crash). On iOS it is `log show` for the app's own process (its `CFBundleExecutable`) since the simulator booted, info and debug levels included. A log that cannot be read, or that exceeds 8 MiB, makes the run an error; the screen and UI files are still kept. `run.lock.json` records the app's SHA-256 and the device runtime. The cleanup record says whether the emulator exited on request, or that the simulator and its companion are gone.
 
-On Android a screen read that times out, returns no tree or cannot remove its scratch files is repeated, up to three reads in all and within the step's `timeout_ms`. The cleanup record lists the reason for each repeat in `screen_read_retries`, so check it when a run was slow. Taps and typing are never repeated this way.
+On Android a screen read that times out, returns no tree or cannot remove its scratch files is repeated, up to three reads in all. A step's `timeout_ms` still bounds it; the final read for the evidence has no step, so on a stalled emulator it can take about a minute and a half. The cleanup record lists the reason for each repeat in `screen_read_retries`, so check it when a run was slow. Taps and typing are never repeated this way.
 
 ## Live tests
 

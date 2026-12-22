@@ -318,6 +318,10 @@ impl Runner {
             let result = device.shutdown().await;
             let mut record = json!({"id":id,"ok":result.is_ok(),"quarantined":result.is_err(),
                 "error":result.as_ref().err().map(ToString::to_string)});
+            let retries = device.read_retries();
+            if !retries.is_empty() {
+                record["screen_read_retries"] = json!(retries);
+            }
             if let Ok(detail) = result {
                 record["device"] = detail;
             } else if let Some(e) = record["error"].as_str() {

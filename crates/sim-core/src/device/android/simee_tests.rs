@@ -600,15 +600,18 @@ fn quoted_text_reaches_the_device_shell_as_one_literal_word() {
 
 /// An app whose first `stalls` copies of the tree hang, as a real `adb` did
 /// after UIAutomator had finished.
-fn stalling_app(dir: &Path, stalls: u32, cancel: watch::Receiver<bool>) -> App {
+/// While they hang, `rmdir` fails if `leak` is set.
+fn stalling_app(dir: &Path, stalls: u32, leak: bool, cancel: watch::Receiver<bool>) -> App {
     let adb = dir.join("adb");
     crate::write_executable(
         &adb,
         &format!(
             r#"#!/bin/sh
 echo "$3 $4" >> "$0.calls"
+cats=$(grep -c 'exec-out cat' "$0.calls")
+[ "$4" = rmdir ] && {leak} && [ "$cats" -le {stalls} ] && exit 1
 [ "$4" = cat ] || exit 0
-[ "$(grep -c 'exec-out cat' "$0.calls")" -gt {stalls} ] || exec /bin/sleep 30
+[ "$cats" -gt {stalls} ] || exec /bin/sleep 30
 echo '<hierarchy><node bounds="[0,0][10,10]" text="Hi"/></hierarchy>'
 "#
         ),
@@ -626,24 +629,20 @@ echo '<hierarchy><node bounds="[0,0][10,10]" text="Hi"/></hierarchy>'
 async fn a_stalled_screen_read_is_repeated_and_reported() {
     let dir = tempfile::tempdir().unwrap();
     let (_tx, cancel) = watch::channel(false);
-    let app = stalling_app(dir.path(), 1, cancel);
+    let app = stalling_app(dir.path(), 1, false, cancel);
     let read = app.snapshot().await.unwrap();
     assert_eq!(read.elements[0].text.as_deref(), Some("Hi"));
     // The stalled read still removed its directory.
     let calls = std::fs::read_to_string(dir.path().join("adb.calls")).unwrap();
     assert_eq!(calls.matches("shell rmdir").count(), 2, "{calls}");
-    let info = app.shutdown().await.unwrap();
-    assert_eq!(
-        info["screen_read_retries"],
-        json!(["read UI hierarchy timed out"])
-    );
+    assert_eq!(app.read_retries(), ["read UI hierarchy timed out"]);
 }
 
 #[tokio::test]
 async fn a_screen_read_that_keeps_stalling_names_the_command() {
     let dir = tempfile::tempdir().unwrap();
     let (_tx, cancel) = watch::channel(false);
-    let app = stalling_app(dir.path(), 99, cancel);
+    let app = stalling_app(dir.path(), 99, false, cancel);
     let error = app.snapshot().await.err().unwrap().to_string();
     assert_eq!(error, "read screen: read UI hierarchy timed out");
     let calls = std::fs::read_to_string(dir.path().join("adb.calls")).unwrap();
@@ -654,7 +653,7 @@ async fn a_screen_read_that_keeps_stalling_names_the_command() {
 async fn a_cancelled_screen_read_is_not_repeated() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, cancel) = watch::channel(false);
-    let app = stalling_app(dir.path(), 99, cancel);
+    let app = stalling_app(dir.path(), 99, false, cancel);
     let calls = || std::fs::read_to_string(dir.path().join("adb.calls")).unwrap_or_default();
     let stop = async {
         while !calls().contains("cat") {
@@ -665,4 +664,20 @@ async fn a_cancelled_screen_read_is_not_repeated() {
     let (read, ()) = tokio::join!(app.snapshot(), stop);
     assert!(matches!(read, Err(Error::Cancelled)));
     assert_eq!(calls().matches("uiautomator").count(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_cleanup_is_repeated_and_keeps_the_stalled_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_tx, cancel) = watch::channel(false);
+    let app = stalling_app(dir.path(), 1, true, cancel);
+    app.snapshot().await.unwrap();
+    let retries = app.read_retries();
+    assert_eq!(retries.len(), 1, "{retries:?}");
+    assert!(
+        retries[0].ends_with(
+            ": read UI hierarchy timed out, rmdir: tool exited unsuccessfully (code Some(1))"
+        ),
+        "{retries:?}"
+    );
 }

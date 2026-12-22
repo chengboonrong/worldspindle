@@ -310,6 +310,15 @@ impl Device {
             Self::Fake(_) => Ok(fake::PNG.to_vec()),
         }
     }
+    /// Why each repeated screen read was repeated, for the cleanup record.
+    pub fn read_retries(&self) -> Vec<String> {
+        match self {
+            Self::Android(d) => d.read_retries(),
+            Self::Ios(_) => Vec::new(),
+            #[cfg(test)]
+            Self::Fake(d) => d.read_retries(),
+        }
+    }
     /// Stops the device and verifies nothing is left. Never cancelled.
     pub async fn shutdown(&self) -> Result<Value> {
         match self {
