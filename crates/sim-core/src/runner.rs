@@ -1480,13 +1480,20 @@ async fn settled_text(
 }
 
 /// `settled_text` after typing, when the field may be gone for good: a
-/// one-time-code page submits itself on the last digit. Two reads 250 ms apart
-/// without the field also end it.
+/// one-time-code page submits itself on the last digit. Without a match it
+/// settles on every text field left, since typing can also change the text the
+/// selector matched.
 async fn typed(device: &Device, selector: &Selector) -> crate::device::Result<()> {
     let mut last = None;
     loop {
         let elements = device.elements().await?;
-        let now = unique(&elements, selector, true)?.map(|e| e.text.clone());
+        let now = match unique(&elements, selector, true)? {
+            Some(e) => (true, vec![e.text.clone()]),
+            None => {
+                let fields = elements.iter().filter(|e| e.editable);
+                (false, fields.map(|e| e.text.clone()).collect())
+            }
+        };
         if last.as_ref() == Some(&now) {
             return Ok(());
         }
