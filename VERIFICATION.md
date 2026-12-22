@@ -397,3 +397,14 @@ This closes the gap left by the backend outcome checks entry: the app now writes
 - The Send button changed the fixture's layout, so the existing live tests ran again: `ios_greeter_end_to_end` PASS (1164 s), `android_greeter_end_to_end` PASS (339 s), `both_platforms_in_one_world` PASS (135 s). The changes after those runs were a stricter negative check, timeout scaling for assertions and `mkdir -p` in the build scripts. Only the two orders tests ran again after them.
 - An independent review found that a mistyped name could have passed as a lost order. The live test now also checks that only Ada's order is stored.
 - Not covered: the orders tests on the SDK emulator (Simee only) and in hosted CI.
+
+## MVP · A private shop app's orders reach its backend · 22 December 2026
+
+The owner's private Flutter shop app ran against its local Supabase: sign in with a one-time code, design a product, check out. `http-json` checks then read the orders table. The worlds stay outside this public repository.
+
+- **iOS 27.0 simulator and Android through Simee: PASS on the final code.** No order for the run's unique recipient before checkout; exactly one after it, with the expected total, item total, status, address and phone. A direct database query showed the same rows. The service key did not appear in the run directories.
+- **Defect found and fixed:** `type_text` timed out when a one-time-code page submitted itself on the last digit, because it waited for a field that had gone. It now also ends when no text field matches the selector and the remaining fields have settled. Two new runner tests fail without the fix.
+- **Seven earlier attempts:** one more iOS pass, before the review fixes, and six that did not pass. One iOS timeout was the defect above. Two iOS timeouts and one Android timeout came at a 10 s limit while the number was typed; the two iOS runs ended with the host CPU at 0% to 2% idle. Two Android runs ended with `UIAutomator: command timed out`, one of them with the host about 55% idle, so that cause is not settled.
+- Android step limits were raised to 30 s: each UI read takes about 2 s on Simee, and typing took up to 14 s.
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 203 passed, 0 failed, 6 ignored.
+- Not covered: the Greeter live tests on this change, the Android SDK emulator, and hosted CI for the shop app.
