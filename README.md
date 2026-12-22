@@ -1,5 +1,14 @@
 # Worldspindle · v0.4 multi-actor preview
 
+## Architecture
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.png">
+  <img src="docs/architecture.png" alt="Worldspindle architecture: sim-cli loads a world through sim-spec, sim-core runs it against synthetic services and Android or iOS devices, and masked evidence is saved under runs/">
+</picture>
+
+Blue lines follow a scenario run. Screenshots are saved unmasked. The [HTML version](docs/architecture.html) is self-contained; download it to open it in a browser.
+
 ## App actors on emulators and simulators
 
 A scenario can boot an Android emulator or an iOS simulator, install your APK or `.app`, tap and type through its UI, and assert on the device's own accessibility tree. The [device guide](docs/DEVICES.md) covers host setup and the [Greeter example](examples/greeter), whose one scenario file runs on both platforms. See [ADR 0006](docs/adr/0006-app-actors.md).
