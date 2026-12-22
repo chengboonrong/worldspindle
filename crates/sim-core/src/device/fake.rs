@@ -6,6 +6,7 @@
 //! `fake-keyboard` covers a scrollable city field, `fake-pinned` keeps it in place,
 //! `fake-overshoot` scrolls it three times as far as each swipe,
 //! `fake-lag` shows half of the typed name in the next two reads,
+//! `fake-submit` leaves the page, with its `name` field, one read after typing,
 //! `fake-deaf` ignores the first tap on `greet` after launch,
 //! `fake-dead` ignores every tap on `greet`,
 //! `fake-slide` moves `greet` into place over the first three reads after launch,
@@ -48,6 +49,8 @@ struct State {
     cursor: usize,
     /// `fake-lag`: what the next reads show instead of `name`, and how many.
     stale: Option<(String, u8)>,
+    /// `fake-submit`: reads left before the `name` field goes, once typed into.
+    submit: Option<u8>,
     /// `fake-slide`: reads left before `greet` stops moving.
     slide: u8,
     ignored_greet: bool,
@@ -213,6 +216,11 @@ impl Fake {
             greet,
             element("greeting", &s.greeting, 40.0),
         ];
+        match &mut s.submit {
+            Some(0) => out.retain(|e| !e.editable),
+            Some(left) => *left -= 1,
+            None => {}
+        }
         if self.kind == "fake-twin" {
             out.push(element("greet", "Greet", 60.0));
         }
@@ -293,6 +301,9 @@ impl Fake {
             if self.kind == "fake-lag" {
                 let half = s.name.chars().count() / 2;
                 s.stale = Some((s.name.chars().take(half).collect(), 2));
+            }
+            if self.kind == "fake-submit" {
+                s.submit = Some(1);
             }
         }
         Ok(())

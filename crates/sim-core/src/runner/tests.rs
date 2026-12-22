@@ -1266,6 +1266,28 @@ async fn clear_text_counts_from_a_settled_read() {
 }
 
 #[tokio::test]
+async fn typing_ends_when_the_app_submits_and_leaves() {
+    // A one-time-code page submits on the last digit and takes its field away.
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: code, action: {actor: phone, operation: type_text, selector: {id: name}, text: "123456", timeout_ms: 3000}}
+  - {id: gone, assert: {source: "ui:phone", query: elements, filter: {id: name}, operator: count_equals, expected: 0}}
+  - {id: again, action: {actor: phone, operation: type_text, selector: {id: name}, text: "1", timeout_ms: 1000}}
+"#;
+    let (_dir, p) = app_world("fake-submit", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.steps[1]["status"], "PASS", "{:?}", rep.steps);
+    assert_eq!(rep.assertions[0]["status"], "PASS", "{:?}", rep.assertions);
+    // A field that is missing before typing is still a timeout, and nothing is typed.
+    assert_eq!(rep.status, Status::Timeout);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 5", "type 123456"])
+    );
+}
+
+#[tokio::test]
 async fn press_back_reaches_the_app() {
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}
