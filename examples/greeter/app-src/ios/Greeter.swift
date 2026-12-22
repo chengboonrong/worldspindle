@@ -2,7 +2,7 @@ import CoreLocation
 import SwiftUI
 
 /// Test fixture: type a name, press Greet, read the greeting; press Locate to
-/// ask for location.
+/// ask for location; press Send to post an order to `backend.py`.
 @main
 struct GreeterApp: App {
     var body: some Scene {
@@ -15,6 +15,7 @@ struct ContentView: View {
     @State private var greeting = ""
     @State private var notes = ""
     @State private var city = ""
+    @State private var order = ""
     @StateObject private var locator = Locator()
 
     var body: some View {
@@ -25,8 +26,14 @@ struct ContentView: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .accessibilityIdentifier("name")
-                Button("Greet") { greeting = "Hello, \(name)" }
-                    .accessibilityIdentifier("greet")
+                HStack(spacing: 24) {
+                    Button("Greet") { greeting = "Hello, \(name)" }
+                        .accessibilityIdentifier("greet")
+                    Button("Send") { send() }
+                        .accessibilityIdentifier("send")
+                    Text(order)
+                        .accessibilityIdentifier("order")
+                }
                 Text(greeting)
                     .font(.title)
                     .accessibilityIdentifier("greeting")
@@ -55,6 +62,20 @@ struct ContentView: View {
                 }
             }
             .padding(32)
+        }
+    }
+
+    /// Shows only that the backend accepted the order, not that it kept it.
+    private func send() {
+        order = "Sending"
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:18473/orders")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(
+            withJSONObject: ["customer": name, "total_minor": 2450])
+        Task {
+            let reply = try? await URLSession.shared.data(for: request).1
+            order = (reply as? HTTPURLResponse)?.statusCode == 202 ? "Order received" : "Order failed"
         }
     }
 }

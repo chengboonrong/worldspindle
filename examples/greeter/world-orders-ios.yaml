@@ -1,0 +1,30 @@
+sws_version: "0.1.0"
+metadata:
+  id: greeter_orders_ios
+  name: Greeter orders on an iOS simulator
+  version: "0.1.0"
+world:
+  seed: 7
+  clock: monotonic
+  isolation: local
+actors:
+  phone:
+    adapter: ios-app
+    config:
+      # A simulator is created for each run and deleted afterwards. Without
+      # `runtime`, simctl picks the newest runtime that supports the device.
+      device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro
+      app: apps/Greeter.app
+      bundle_id: dev.worldspindle.greeter
+resources:
+  # Start it first: GREETER_TOKEN=... python3 examples/greeter/backend.py
+  shop:
+    adapter: http-json
+    config:
+      port: 18473
+      headers: {Authorization: {secret_env: GREETER_TOKEN, prefix: "Bearer "}}
+      queries:
+        orders: {path: /orders, rows: orders}
+scenarios:
+  - scenarios/order.yaml
+  - scenarios/order_lost_negative.yaml

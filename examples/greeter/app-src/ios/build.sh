@@ -2,6 +2,7 @@
 # Builds the Greeter test app for the iOS Simulator with swiftc only (no Xcode project).
 # Usage: build.sh OUTPUT.app. Needs Xcode on an Apple Silicon Mac.
 set -euo pipefail
+mkdir -p "$(dirname "$1")"
 out=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 src=$(cd "$(dirname "$0")" && pwd)
 sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)

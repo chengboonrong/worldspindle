@@ -55,6 +55,16 @@ cargo run --locked -p sim-cli -- run examples/greeter/world-both.yaml --scenario
 
 `greet` passes. `greet_wrong_name_negative` fails on purpose and exits 1. The same scenario file runs on both platforms because both worlds name their actor `phone`.
 
+The orders worlds also check the backend ([guide](BACKEND.md)). Send posts an order to `backend.py`, which accepts it at once and stores it a second later:
+
+```sh
+export GREETER_TOKEN=any-local-token
+python3 examples/greeter/backend.py &
+cargo run --locked -p sim-cli -- run examples/greeter/world-orders-ios.yaml --all
+```
+
+`order` passes. In `order_lost_negative` the screen says `Order received` but the backend has lost the order, so the run fails on purpose. Use `world-orders-android.yaml` for Android, and restart the backend before each run, because it keeps earlier orders.
+
 ## Test your own app
 
 Copy a world, point it at your build, and write steps against your app's identifiers:
@@ -96,7 +106,11 @@ For Simee, set `WORLDSPINDLE_ANDROID_RUNNER=simee` and `WORLDSPINDLE_AVD=ws_sime
 cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture ios_greeter_end_to_end
 cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture android_greeter_end_to_end
 cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture both_platforms_in_one_world
+cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture ios_orders_reach_the_backend
+cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture android_orders_reach_the_backend
 ```
+
+The two orders tests start `backend.py` themselves. Run them one at a time, because it uses the fixed port 18473.
 
 These tests run locally, not in hosted CI. Run them before pushing a change to the device drivers. `WORLDSPINDLE_AVD`, `WORLDSPINDLE_IOS_DEVICE`, `WORLDSPINDLE_BOOT_TIMEOUT_MS` and `WORLDSPINDLE_RUNS_DIR` override the AVD name, the simulator device type and the boot limit, and set where run directories are kept. On a busy host the tests lengthen every scenario `timeout_ms` and the boot limit by the 1-minute load per CPU, between 1 and 4 times and within the loader's limits, and print the factor; `WORLDSPINDLE_TIMEOUT_SCALE` sets it instead.
 

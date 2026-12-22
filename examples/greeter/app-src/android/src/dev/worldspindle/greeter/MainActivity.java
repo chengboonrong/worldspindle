@@ -9,10 +9,15 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
 
 /**
  * Test fixture: type a name, press Greet, read the greeting; press Locate to ask for location.
- * Back shows "Back pressed".
+ * Back shows "Back pressed". Send posts an order to backend.py.
  */
 public class MainActivity extends Activity {
     private static final String[] LOCATION = {
@@ -45,7 +50,24 @@ public class MainActivity extends Activity {
         greeting.setTextSize(24);
         greet.setOnClickListener(v -> greeting.setText("Hello, " + name.getText()));
         root.addView(name);
-        root.addView(greet);
+        Button send = new Button(this);
+        send.setId(R.id.send);
+        send.setText("Send");
+        TextView order = new TextView(this);
+        order.setId(R.id.order);
+        send.setOnClickListener(v -> {
+            order.setText("Sending");
+            String customer = name.getText().toString();
+            new Thread(() -> {
+                String shown = accepted(customer) ? "Order received" : "Order failed";
+                runOnUiThread(() -> order.setText(shown));
+            }).start();
+        });
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.addView(greet);
+        buttons.addView(send);
+        buttons.addView(order);
+        root.addView(buttons);
         Button locate = new Button(this);
         locate.setId(R.id.locate);
         locate.setText("Locate");
@@ -72,6 +94,26 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(root);
         setContentView(scroll);
+    }
+
+    /** Whether the backend accepted the order, not whether it kept it. */
+    private static boolean accepted(String customer) {
+        try {
+            // The emulator's name for the host's loopback interface.
+            HttpURLConnection http =
+                (HttpURLConnection) new URL("http://10.0.2.2:18473/orders").openConnection();
+            http.setConnectTimeout(10_000);
+            http.setReadTimeout(10_000);
+            http.setDoOutput(true);
+            http.setRequestProperty("Content-Type", "application/json");
+            String body = new JSONObject().put("customer", customer).put("total_minor", 2450).toString();
+            try (OutputStream out = http.getOutputStream()) {
+                out.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            return http.getResponseCode() == 202;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private boolean granted() {
