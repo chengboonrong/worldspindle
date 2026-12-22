@@ -1230,7 +1230,7 @@ impl Ctx<'_> {
                     if let Some(text) = &a.text {
                         device.type_text(text).await?;
                         // Typing lands after the tool returns; finish once it shows.
-                        settled_text(&device, s).await?;
+                        typed(&device, s).await?;
                     }
                     Ok(())
                 }
@@ -1476,6 +1476,29 @@ async fn settled_text(
             return Ok(now);
         }
         last = now;
+    }
+}
+
+/// `settled_text` after typing, when the field may be gone for good: a
+/// one-time-code page submits itself on the last digit. Without a match it
+/// settles on every text field left, since typing can also change the text the
+/// selector matched.
+async fn typed(device: &Device, selector: &Selector) -> crate::device::Result<()> {
+    let mut last = None;
+    loop {
+        let elements = device.elements().await?;
+        let now = match unique(&elements, selector, true)? {
+            Some(e) => (true, vec![e.text.clone()]),
+            None => {
+                let fields = elements.iter().filter(|e| e.editable);
+                (false, fields.map(|e| e.text.clone()).collect())
+            }
+        };
+        if last.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        last = Some(now);
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 

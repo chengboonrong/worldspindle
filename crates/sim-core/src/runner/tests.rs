@@ -1247,7 +1247,7 @@ async fn clear_text_empties_the_field_wherever_the_cursor_is() {
 
 #[tokio::test]
 async fn clear_text_counts_from_a_settled_read() {
-    // The tree shows "Ada Lo" for two reads after typing, like the stale read
+    // The tree shows part of the name for three reads after typing, like the stale read
     // that left "Ada " in a live iOS run.
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}
@@ -1263,6 +1263,43 @@ async fn clear_text_counts_from_a_settled_read() {
     assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
     let log = rep.cleanup[0]["device"]["log"].as_array().unwrap();
     assert!(log.contains(&json!("clear 12")), "{log:?}");
+}
+
+#[tokio::test]
+async fn typing_settles_when_it_changes_the_text_the_selector_matched() {
+    // "Ada" no longer matches once typed into, but the field is still there and still filling.
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: first, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada}}
+  - {id: more, action: {actor: phone, operation: type_text, selector: {text: Ada}, text: "Bob "}}
+  - {id: full, assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: Bob Ada}}
+"#;
+    let (_dir, p) = app_world("fake-lag", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.assertions);
+}
+
+#[tokio::test]
+async fn typing_ends_when_the_app_submits_and_leaves() {
+    // A one-time-code page submits on the last digit and takes its field away.
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: code, action: {actor: phone, operation: type_text, selector: {id: name}, text: "123456", timeout_ms: 3000}}
+  - {id: gone, assert: {source: "ui:phone", query: elements, filter: {id: name}, operator: count_equals, expected: 0}}
+  - {id: again, action: {actor: phone, operation: type_text, selector: {id: name}, text: "1", timeout_ms: 1000}}
+"#;
+    let (_dir, p) = app_world("fake-submit", steps);
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.steps[1]["status"], "PASS", "{:?}", rep.steps);
+    assert_eq!(rep.assertions[0]["status"], "PASS", "{:?}", rep.assertions);
+    // A field that is missing before typing is still a timeout, and nothing is typed.
+    assert_eq!(rep.status, Status::Timeout);
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 5", "type 123456"])
+    );
 }
 
 #[tokio::test]

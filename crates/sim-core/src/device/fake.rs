@@ -5,7 +5,8 @@
 //! two `greet` buttons, `fake-twin-field` two `name` fields, `fake-list` adds 30 scrollable rows,
 //! `fake-keyboard` covers a scrollable city field, `fake-pinned` keeps it in place,
 //! `fake-overshoot` scrolls it three times as far as each swipe,
-//! `fake-lag` shows half of the typed name in the next two reads,
+//! `fake-lag` shows a growing part of the typed name in the next three reads,
+//! `fake-submit` leaves the page, with its `name` field, one read after typing,
 //! `fake-deaf` ignores the first tap on `greet` after launch,
 //! `fake-dead` ignores every tap on `greet`,
 //! `fake-slide` moves `greet` into place over the first three reads after launch,
@@ -46,8 +47,10 @@ struct State {
     /// Character index in the focused field. A tap puts it at the start, the worst case
     /// for clearing.
     cursor: usize,
-    /// `fake-lag`: what the next reads show instead of `name`, and how many.
-    stale: Option<(String, u8)>,
+    /// `fake-lag`: what the next reads show instead of `name`, last first.
+    stale: Vec<String>,
+    /// `fake-submit`: reads left before the `name` field goes, once typed into.
+    submit: Option<u8>,
     /// `fake-slide`: reads left before `greet` stops moving.
     slide: u8,
     ignored_greet: bool,
@@ -181,13 +184,7 @@ impl Fake {
             height: 200.0,
         };
         let mut s = self.state.borrow_mut();
-        let name = match &mut s.stale {
-            Some((shown, left)) if *left > 0 => {
-                *left -= 1;
-                shown.clone()
-            }
-            _ => s.name.clone(),
-        };
+        let name = s.stale.pop().unwrap_or_else(|| s.name.clone());
         if !s.launched {
             return Snapshot {
                 screen: Some(screen),
@@ -213,6 +210,11 @@ impl Fake {
             greet,
             element("greeting", &s.greeting, 40.0),
         ];
+        match &mut s.submit {
+            Some(0) => out.retain(|e| !e.editable),
+            Some(left) => *left -= 1,
+            None => {}
+        }
         if self.kind == "fake-twin" {
             out.push(element("greet", "Greet", 60.0));
         }
@@ -291,8 +293,13 @@ impl Fake {
             field.insert_str(byte(field, cursor), text);
             s.cursor += text.chars().count();
             if self.kind == "fake-lag" {
-                let half = s.name.chars().count() / 2;
-                s.stale = Some((s.name.chars().take(half).collect(), 2));
+                let n = s.name.chars().count();
+                s.stale = [3, 2, 1]
+                    .map(|q| s.name.chars().take(n * q / 4).collect())
+                    .into();
+            }
+            if self.kind == "fake-submit" {
+                s.submit = Some(1);
             }
         }
         Ok(())
