@@ -18,6 +18,10 @@ use tokio::sync::watch;
 
 const SMALL: u64 = 64 * 1024;
 const MIB: u64 = 1024 * 1024;
+/// UIAutomator itself waits up to 10 s for the screen to go idle.
+const DUMP_LIMIT: Duration = Duration::from_secs(12);
+/// Copying the tree back takes milliseconds, so more than this is a stall.
+const COPY_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 
 #[derive(Debug, Error)]
 pub enum AndroidError {
@@ -29,8 +33,8 @@ pub enum AndroidError {
     Invalid(&'static str),
     #[error("tool exited unsuccessfully (code {0:?})")]
     Exit(Option<i32>),
-    #[error("command timed out")]
-    Timeout,
+    #[error("{0} timed out")]
+    Timeout(&'static str),
     #[error("output exceeded the size limit")]
     Overflow,
     #[error("cancelled")]
@@ -53,7 +57,8 @@ use AndroidError as Error;
 impl AndroidError {
     fn at(self, step: &'static str) -> Self {
         match self {
-            Self::Cancelled | Self::Timeout => self,
+            Self::Cancelled => self,
+            Self::Timeout(_) => Self::Timeout(step),
             _ => Self::Step {
                 step,
                 source: Box::new(self),
@@ -242,11 +247,13 @@ impl Android {
         .await
         .map_err(|e| e.at("create UI directory"))?;
         let result = async {
-            adb.adb(&["-s", id, "shell", "uiautomator", "dump", &file], SMALL)
+            let dump = ["-s", id, "shell", "uiautomator", "dump", &file];
+            adb.run(&adb.adb, &dump, SMALL, DUMP_LIMIT, true)
                 .await
                 .map_err(|e| e.at("UIAutomator"))?;
+            let copy = ["-s", id, "exec-out", "cat", &file];
             let xml = adb
-                .adb(&["-s", id, "exec-out", "cat", &file], 4 * MIB)
+                .run(&adb.adb, &copy, 4 * MIB, COPY_LIMIT, true)
                 .await
                 .map_err(|e| e.at("read UI hierarchy"))?;
             validate_ui(&xml)?;
@@ -332,7 +339,7 @@ impl Android {
                         json!({"mode":"scrcpy","serial":id,"status":"process_exited","max_seconds":seconds}),
                     );
                 }
-                Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
+                Err(e @ (Error::Cancelled | Error::Timeout(_))) => return Err(e),
                 Err(e) => e.to_string(),
             }
         } else {

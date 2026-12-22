@@ -64,7 +64,7 @@ impl Tools {
             .await
             .map_err(|e| match e {
                 ProcError::Cancelled => Error::Cancelled,
-                ProcError::Timeout => Error::Timeout,
+                ProcError::Timeout => Error::Timeout("command"),
                 ProcError::Overflow => Error::Overflow,
                 ProcError::Exit(code, _) => Error::Exit(code),
                 ProcError::Io(e) => Error::Io(e),
