@@ -158,7 +158,8 @@ impl App {
             .await
             .map_err(Error::tool("simctl bootstatus"))?;
         let services_off = if trim {
-            // A runtime that ignores the file must not pass for a slim one.
+            // A runtime that ignores the file must not pass for a slim one. This is
+            // the first process spawned, so it gets the boot deadline (see below).
             let args = [
                 "spawn",
                 &self.udid,
@@ -168,7 +169,7 @@ impl App {
             ];
             let out = self
                 .host
-                .simctl(&args, Duration::from_secs(30), cancel.clone())
+                .simctl(&args, boot, cancel.clone())
                 .await
                 .map_err(Error::tool("simctl spawn launchctl"))?;
             Some(slim::confirm(&out)?)

@@ -15,7 +15,8 @@ case "$*" in
   "simctl create "*) touch device; echo "$udid";;
   "simctl bootstatus $udid -b")
     if [ -e "$plist" ]; then cp "$plist" at_boot; fi
-    if [ "$mode" = no_boot ]; then fail "boot failed"; fi;;
+    if [ "$mode" = no_boot ]; then fail "boot failed"; fi
+    if [ "$mode" = stuck ]; then touch booting; exec sleep 30; fi;;
   "simctl spawn $udid launchctl print-disabled user/foreground")
     if [ "$mode" = ignored ]; then
       echo "disabled services = (no disabled services)"; exit 0
@@ -159,6 +160,23 @@ async fn a_runtime_that_ignores_the_list_is_not_called_slim() {
 async fn a_failed_slim_boot_names_the_mode() {
     let error = Fixture::new("no_boot").boot_error().await;
     assert!(error.ends_with("boot failed (services: slim)"), "{error}");
+}
+
+#[tokio::test]
+async fn a_cancelled_slim_boot_leaves_no_simulator_or_list() {
+    let f = Fixture::new("stuck");
+    let cancel = async {
+        while !f.dir.path().join("booting").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(f.plist().exists());
+        f.cancel.send(true).unwrap();
+    };
+    let (booted, ()) = tokio::join!(f.boot(IosServices::Slim), cancel);
+    let error = booted.err().unwrap();
+    assert!(matches!(error, Error::Cancelled), "{error}");
+    assert!(!f.dir.path().join("device").exists());
+    assert!(!f.plist().exists());
 }
 
 #[tokio::test]

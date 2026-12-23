@@ -9,9 +9,9 @@ use std::{
 };
 
 /// Jobs seen running in a full iOS 27.0 simulator that serve features left to
-/// `services: full`. Never add these: without `sleepd` SpringBoard spins,
-/// without `nanoregistryd` `simctl install` and `launch` never return, and
-/// without `appprotectiond` `simctl install` hangs.
+/// `services: full`. Never add these: without `nanoregistryd` `simctl install`
+/// and `launch` never return, and without `sleepd` SpringBoard retries it
+/// without end.
 pub(super) const OFF: &[&str] = &[
     // Siri, dictation and on-device intelligence
     "com.apple.assistant_cdmd",
