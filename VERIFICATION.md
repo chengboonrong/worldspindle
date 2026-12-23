@@ -427,3 +427,25 @@ The owner's private Flutter shop app ran against its local Supabase: sign in wit
 - **Live capture test, Simee, API 36: PASS.** Greeter Android end-to-end test, Simee: **PASS** (321 s, host load 4.8 at start, 5.3 at end). Only documentation changed after these runs.
 - `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 207 passed, 0 failed, 6 ignored. An independent review found no code defects and three outdated lines in `docs/ANDROID.md`, now fixed.
 - **Not covered at the time of writing:** API 35, which the CI emulator jobs run, and the private shop app on this change.
+
+## MVP · Slim iOS simulators · 23 December 2026
+
+M1 Max, 64 GB, macOS 27.3, Xcode 27.3, iOS 27.0 (24A434), iPhone 18 Pro, Greeter. Other agents were building and booting devices on the same Mac, so the times below are not a speed comparison.
+
+- **Greeter iOS end-to-end test, `services: slim`: PASS**, three runs of nine scenarios each, every one on a fresh simulator (833 s, 502 s and 507 s; 1-minute load at start 257, 138 and 80). They cover install, launch, taps, typing, scrolling, clearing, the keyboard, preset permissions, both answers to the permission dialog, app restarts, screenshots and app logs. All 27 reports record `services_off: 102`. The first run came before a small cleanup of the code that writes the file.
+- **Orders reach the backend, `services: slim`: PASS** twice (193 s and 129 s, load 115 and 201 at start).
+- **Greeter iOS end-to-end test, `services: full`: PASS** (940 s, load 80 at start, 552 at end), one run.
+- **Two simulators in one run, slim and full: PASS**, two runs each. Both apps were driven in parallel and each showed its own greeting.
+- **Memory** is the physical footprint from `top`, summed over the simulator's `launchd_sim` process tree and its idb companion, read about 35 s and 55 s after the greeting appeared. Host helpers are the CoreSimulator processes shared by all simulators; they used 57 to 70 MB with none running.
+
+| Run | Slim | Slim host helpers | Full | Full host helpers |
+| --- | --- | --- | --- | --- |
+| One simulator, run 1 | 836, 840 MB | 233, 233 MB | 2,424, 2,537 MB | 371, 371 MB |
+| One simulator, run 2 | 835, 833 MB | 235, 233 MB | 2,368, 2,395 MB | 373, 371 MB |
+| Two simulators, run 1 | 1,575, 1,626 MB | 402, 403 MB | 5,227, 4,274 MB | 1,015, 696 MB |
+| Two simulators, run 2 | 1,576, 1,621 MB | 401, 401 MB | 4,320, 4,550 MB | 715, 695 MB |
+
+- **What else works in slim mode.** A throwaway probe app, not in this repository, was driven by hand in one slim and one full simulator, with the same result in both. Keychain, pasteboard, HTTPS through a test root certificate, a web view, web sign-in, a location update, contacts, calendar, a local notification, `simctl push`, the photo picker and the share sheet all worked.
+- `simctl boot --disabledJob` had no effect on iOS 27.0, so the list goes into `disabled.plist`. Each of the 102 services was seen running in a full simulator's launchd log.
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 215 passed, 0 failed, 6 ignored.
+- **Not covered:** other iOS runtimes, iPads, 8 and 16 GB Macs, Flutter or React Native apps, remote push, background tasks and universal links. No independent review has been done yet.

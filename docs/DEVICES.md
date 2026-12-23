@@ -23,6 +23,34 @@ uv tool install fb-idb   # or: pipx install fb-idb
 
 `idb` and `idb_companion` must be on `PATH`. The runner creates a fresh simulator for each run, sets an English locale and a US keyboard, and deletes the simulator and its idb companion afterwards.
 
+## Slim iOS simulators
+
+A full simulator starts well over 200 processes, and most serve features your app never touches. Set `services: slim` in the iOS actor's `config` to leave 102 of its services off:
+
+```yaml
+config:
+  device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro
+  app: apps/MyApp.app
+  bundle_id: com.example.app
+  services: slim   # default: full
+```
+
+Memory on an M1 Max with macOS 27.3, showing Greeter on iPhone 18 Pro, iOS 27.0:
+
+| Running at once | `slim` | `full` |
+| --- | --- | --- |
+| One simulator | 0.84 GB, about 100 processes | 2.4 to 2.5 GB, 255 to 278 processes |
+| Two simulators | 1.6 GB | 4.3 to 5.2 GB |
+| CoreSimulator's own helpers, one / two simulators | 0.2 / 0.4 GB | 0.4 / 0.7 to 1.0 GB |
+
+Memory grows as the app opens web views, the photo picker or the share sheet: one slim simulator reached 1.2 GB that way, and a full one 3.2 GB.
+
+These worked in slim mode on iOS 27.0: taps, typing, scrolling, screenshots, app logs, permission prompts, keychain, pasteboard, HTTPS with a root certificate added through `simctl keychain`, web views, web sign-in (`ASWebAuthenticationSession`), location updates, contacts, calendar, local notifications, `simctl push`, the photo picker and the share sheet. The photo picker opens, but idb does not see inside it in either mode.
+
+Use `full`, the default, for an app that needs remote push from Apple's servers, StoreKit, Sign in with Apple, iCloud or CloudKit, Siri, Shortcuts or App Intents, widgets or Live Activities, HealthKit, HomeKit, CallKit, Wallet or Spotlight. In slim mode those calls can fail or never answer. Keep one `full` run in your release checks.
+
+The report and `run.lock.json` record `services: slim` and the number of services off (`services_off`) under the actor's runtime. A boot error in slim mode ends with `(services: slim)`; try `full` first when you see one. See [ADR 0013](adr/0013-slim-ios-simulators.md).
+
 ## Android through Simee
 
 The SDK runner is the default. To use [Simee](https://github.com/auto-mobile-oss/simee), keep the SDK platform tools for `adb`. Install Simee and prepare a golden AVD once.
@@ -81,6 +109,7 @@ actors:
       app: apps/MyApp.app          # a simulator build
       bundle_id: com.example.app
       # runtime: com.apple.CoreSimulator.SimRuntime.iOS-27-0  (newest if absent)
+      # services: slim             (fewer background services, less memory)
       # boot_timeout_ms: 180000
 ```
 
@@ -102,7 +131,7 @@ On Android a screen read that times out or returns no tree is repeated, up to th
 
 ## Live tests
 
-For Simee, set `WORLDSPINDLE_ANDROID_RUNNER=simee` and `WORLDSPINDLE_AVD=ws_simee_golden`.
+For Simee, set `WORLDSPINDLE_ANDROID_RUNNER=simee` and `WORLDSPINDLE_AVD=ws_simee_golden`. Set `WORLDSPINDLE_IOS_SERVICES=slim` to run the iOS tests on slim simulators.
 
 ```sh
 cargo test --locked -p sim-cli --test device_live -- --ignored --nocapture ios_greeter_end_to_end

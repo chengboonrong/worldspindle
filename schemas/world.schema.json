@@ -163,6 +163,10 @@
                     "type": "string",
                     "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
                   },
+                  "services": {
+                    "enum": ["full", "slim"],
+                    "default": "full"
+                  },
                   "boot_timeout_ms": {
                     "type": "integer",
                     "minimum": 10000,

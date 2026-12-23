@@ -1,10 +1,14 @@
 //! A simulator created for one run with `xcrun simctl`, driven through idb's
 //! accessibility API, then deleted. idb starts one companion per simulator and
 //! leaves it running, so shutdown stops the companion for this UDID.
+mod slim;
+#[cfg(test)]
+mod slim_tests;
+
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot, on_path};
 use crate::process::output;
 use serde_json::{Value, json};
-use sim_spec::{Grant, Permission};
+use sim_spec::{Grant, IosServices, Permission};
 use std::{
     collections::BTreeMap,
     env,
@@ -42,8 +46,16 @@ const PREFS: &[&[&str]] = &[
     ],
 ];
 
-pub(crate) struct App {
+/// The host tools, and the folder `launchd_sim` reads its overrides from.
+/// Tests substitute their own.
+struct Host {
+    xcrun: PathBuf,
     idb: PathBuf,
+    launchd: PathBuf,
+}
+
+pub(crate) struct App {
+    host: Host,
     udid: String,
     bundle_id: String,
     executable: String,
@@ -81,11 +93,28 @@ impl App {
             .await
             .map_err(Error::tool("plutil CFBundleExecutable"))?;
         let executable = parse_executable(&out)?.to_owned();
+        let host = Host {
+            xcrun: "/usr/bin/xcrun".into(),
+            idb,
+            launchd: "/private/var/tmp".into(),
+        };
+        Self::boot_on(host, spec, app, name, executable, cancel).await
+    }
+
+    async fn boot_on(
+        host: Host,
+        spec: &sim_spec::IosApp,
+        app: &Path,
+        name: &str,
+        executable: String,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(Self, Value)> {
         let mut args = vec!["create", name, &spec.device_type];
         args.extend(spec.runtime.as_deref());
         // Not cancellable: a create killed midway may still finish in
         // CoreSimulatorService, leaving a device with no recorded UDID.
-        let out = simctl(&args, Duration::from_secs(60), None)
+        let out = host
+            .simctl(&args, Duration::from_secs(60), None)
             .await
             .map_err(Error::tool("simctl create"))?;
         let udid = String::from_utf8_lossy(&out).trim().to_owned();
@@ -93,7 +122,7 @@ impl App {
             return Err(Error::Invalid("simctl create"));
         }
         let app_handle = Self {
-            idb,
+            host,
             udid,
             bundle_id: spec.bundle_id.clone(),
             executable,
@@ -102,46 +131,88 @@ impl App {
         };
         match app_handle.prepare(spec, app).await {
             Ok(info) => Ok((app_handle, info)),
-            Err(e) => Err(e.after_cleanup(app_handle.shutdown().await)),
+            Err(e) => {
+                // A hang may come from a service that is off, so say so.
+                let e = match e {
+                    Error::Tool(step, why) if spec.services == IosServices::Slim => {
+                        Error::Tool(step, format!("{why} (services: slim)"))
+                    }
+                    e => e,
+                };
+                Err(e.after_cleanup(app_handle.shutdown().await))
+            }
         }
     }
 
     async fn prepare(&self, spec: &sim_spec::IosApp, app: &Path) -> Result<Value> {
         let boot = Duration::from_millis(spec.boot_timeout_ms);
         let cancel = Some(self.cancel.clone());
+        let trim = spec.services == IosServices::Slim;
+        if trim {
+            slim::turn_off(&self.host.launchd, &self.udid)
+                .map_err(|e| Error::Tool("write disabled.plist", e.to_string()))?;
+        }
         // `-b` boots the device and waits, so one deadline covers both.
-        simctl(&["bootstatus", &self.udid, "-b"], boot, cancel.clone())
+        self.host
+            .simctl(&["bootstatus", &self.udid, "-b"], boot, cancel.clone())
             .await
             .map_err(Error::tool("simctl bootstatus"))?;
+        let services_off = if trim {
+            // A runtime that ignores the file must not pass for a slim one.
+            let args = [
+                "spawn",
+                &self.udid,
+                "launchctl",
+                "print-disabled",
+                slim::DOMAIN,
+            ];
+            let out = self
+                .host
+                .simctl(&args, Duration::from_secs(30), cancel.clone())
+                .await
+                .map_err(Error::tool("simctl spawn launchctl"))?;
+            Some(slim::confirm(&out)?)
+        } else {
+            None
+        };
         // Preferences written before the first boot are overwritten by it, and
         // the first process spawned in a fresh device can be slow on CI hosts.
         for pref in PREFS {
             let mut args = vec!["spawn", &self.udid, "defaults", "write"];
             args.extend_from_slice(pref);
-            simctl(&args, boot, cancel.clone())
+            self.host
+                .simctl(&args, boot, cancel.clone())
                 .await
                 .map_err(Error::tool("simctl spawn defaults"))?;
         }
         let path = app.to_str().ok_or(Error::Invalid("app path"))?;
-        simctl(
-            &["install", &self.udid, path],
-            Duration::from_secs(120),
-            cancel.clone(),
-        )
-        .await
-        .map_err(Error::tool("simctl install"))?;
-        let list = simctl(&["list", "-j", "devices"], Duration::from_secs(30), cancel)
+        self.host
+            .simctl(
+                &["install", &self.udid, path],
+                Duration::from_secs(120),
+                cancel.clone(),
+            )
+            .await
+            .map_err(Error::tool("simctl install"))?;
+        let list = self
+            .host
+            .simctl(&["list", "-j", "devices"], Duration::from_secs(30), cancel)
             .await
             .map_err(Error::tool("simctl list"))?;
         let runtime = runtime_of(&list, &self.udid).ok_or(Error::Invalid("simctl list"))?;
-        Ok(json!({
+        let mut info = json!({
             "platform": "ios", "udid": self.udid, "device_type": spec.device_type,
             "runtime": runtime, "bundle_id": self.bundle_id,
-        }))
+        });
+        if let Some(n) = services_off {
+            info["services"] = json!(spec.services);
+            info["services_off"] = json!(n);
+        }
+        Ok(info)
     }
 
     async fn idb(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
-        let mut cmd = Command::new(&self.idb);
+        let mut cmd = Command::new(&self.host.idb);
         cmd.args(["ui"]).args(args).args(["--udid", &self.udid]);
         output(
             cmd,
@@ -166,7 +237,8 @@ impl App {
                 format!("cannot set {permission:?}"),
             ))?;
             let args = ["privacy", &self.udid, action, service, &self.bundle_id];
-            simctl(&args, Duration::from_secs(30), Some(self.cancel.clone()))
+            self.host
+                .simctl(&args, Duration::from_secs(30), Some(self.cancel.clone()))
                 .await
                 .map_err(Error::tool("simctl privacy"))?;
         }
@@ -180,7 +252,8 @@ impl App {
             &self.udid,
             &self.bundle_id,
         ];
-        simctl(&args, Duration::from_secs(30), Some(self.cancel.clone()))
+        self.host
+            .simctl(&args, Duration::from_secs(30), Some(self.cancel.clone()))
             .await
             .map_err(Error::tool("simctl launch"))?;
         // simctl returns before the app is frontmost, and until then idb cannot
@@ -225,7 +298,7 @@ impl App {
     }
 
     pub async fn logs(&self) -> Result<Vec<u8>> {
-        let mut cmd = simctl_command();
+        let mut cmd = self.host.simctl_command();
         cmd.args(log_args(
             &self.udid,
             &self.executable,
@@ -265,7 +338,8 @@ impl App {
         let path = file.to_str().ok_or(Error::Invalid("scratch path"))?;
         let args = ["io", &self.udid, "screenshot", "--type=png", path];
         // Slow on hosted macOS runners, where rendering is in software.
-        simctl(&args, Duration::from_secs(120), Some(self.cancel.clone()))
+        self.host
+            .simctl(&args, Duration::from_secs(120), Some(self.cancel.clone()))
             .await
             .map_err(Error::tool("simctl screenshot"))?;
         let bytes = std::fs::read(&file).map_err(|e| Error::Tool("read screenshot", e.to_string()));
@@ -280,8 +354,11 @@ impl App {
     pub async fn shutdown(&self) -> Result<Value> {
         let wait = Duration::from_secs(60);
         // Fails harmlessly when the device never booted or already stopped.
-        let _ = simctl(&["shutdown", &self.udid], wait, None).await;
-        let deleted = simctl(&["delete", &self.udid], wait, None).await;
+        let _ = self
+            .host
+            .simctl(&["shutdown", &self.udid], wait, None)
+            .await;
+        let deleted = self.host.simctl(&["delete", &self.udid], wait, None).await;
         let mut pkill = Command::new("/usr/bin/pkill");
         pkill.args([
             "-TERM",
@@ -290,7 +367,11 @@ impl App {
         ]);
         // pkill exits 1 when nothing matched.
         let _ = output(pkill, SMALL, Duration::from_secs(10), None).await;
-        let list = simctl(&["list", "-j", "devices"], wait, None)
+        // CoreSimulator deletes the device but leaves its launchd folder.
+        let trimmed = slim::remove(&self.host.launchd, &self.udid);
+        let list = self
+            .host
+            .simctl(&["list", "-j", "devices"], wait, None)
             .await
             .map_err(Error::tool("simctl list"))?;
         if runtime_of(&list, &self.udid).is_some() {
@@ -300,6 +381,7 @@ impl App {
                 format!("simulator remains {why}"),
             ));
         }
+        trimmed.map_err(|e| Error::Tool("remove disabled.plist", e.to_string()))?;
         let mut pgrep = Command::new("/usr/bin/pgrep");
         pgrep.args(["-f", &format!("idb_companion --udid {}", self.udid)]);
         if output(pgrep, SMALL, Duration::from_secs(10), None)
@@ -315,20 +397,23 @@ impl App {
     }
 }
 
-fn simctl_command() -> Command {
-    let mut cmd = Command::new("/usr/bin/xcrun");
-    cmd.arg("simctl");
-    cmd
-}
+impl Host {
+    fn simctl_command(&self) -> Command {
+        let mut cmd = Command::new(&self.xcrun);
+        cmd.arg("simctl");
+        cmd
+    }
 
-async fn simctl(
-    args: &[&str],
-    deadline: Duration,
-    cancel: Option<watch::Receiver<bool>>,
-) -> std::result::Result<Vec<u8>, crate::process::ProcError> {
-    let mut cmd = simctl_command();
-    cmd.args(args);
-    output(cmd, 4 * MIB, deadline, cancel).await
+    async fn simctl(
+        &self,
+        args: &[&str],
+        deadline: Duration,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> std::result::Result<Vec<u8>, crate::process::ProcError> {
+        let mut cmd = self.simctl_command();
+        cmd.args(args);
+        output(cmd, 4 * MIB, deadline, cancel).await
+    }
 }
 
 fn validate_executable(name: &str) -> Result<()> {

@@ -1,0 +1,215 @@
+use super::*;
+use std::fs;
+
+/// Keeps what `launchd_sim` would find when the simulator boots as `at_boot`,
+/// and reports those labels as disabled.
+const TOOL: &str = r#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+read -r mode < mode
+read -r udid < udid
+plist="launchd/com.apple.CoreSimulator.SimDevice.$udid/disabled.plist"
+echo "$*" >> calls
+fail() { echo "$1" >&2; exit 1; }
+case "$*" in
+  "simctl create "*) touch device; echo "$udid";;
+  "simctl bootstatus $udid -b")
+    if [ -e "$plist" ]; then cp "$plist" at_boot; fi
+    if [ "$mode" = no_boot ]; then fail "boot failed"; fi;;
+  "simctl spawn $udid launchctl print-disabled user/foreground")
+    if [ "$mode" = ignored ]; then
+      echo "disabled services = (no disabled services)"; exit 0
+    fi
+    sed -n 's|^<key>\(.*\)</key><true/>$|		"\1" => disabled|p' at_boot;;
+  "simctl spawn $udid defaults write "*) ;;
+  "simctl install $udid test.app") ;;
+  "simctl list -j devices")
+    if [ -e device ]; then echo '{"devices":{"iOS":[{"udid":"'$udid'"}]}}'
+    else echo '{"devices":{}}'; fi;;
+  "simctl shutdown $udid") ;;
+  "simctl delete $udid") rm device;;
+  *) fail "unexpected command";;
+esac
+"#;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    udid: String,
+    cancel: watch::Sender<bool>,
+}
+
+impl Fixture {
+    fn new(mode: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("mode"), format!("{mode}\n")).unwrap();
+        // Teardown looks for a companion by UDID, so parallel tests need their own.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let udid = format!("{:08X}-89AB-CDEF-0123-{n:012X}", std::process::id());
+        fs::write(dir.path().join("udid"), format!("{udid}\n")).unwrap();
+        fs::create_dir(dir.path().join("launchd")).unwrap();
+        crate::write_executable(&dir.path().join("xcrun"), TOOL);
+        Self {
+            dir,
+            udid,
+            cancel: watch::channel(false).0,
+        }
+    }
+
+    async fn boot(&self, services: IosServices) -> Result<(App, Value)> {
+        let spec = sim_spec::IosApp {
+            device_type: "phone".into(),
+            runtime: None,
+            app: "test.app".into(),
+            bundle_id: "test.app".into(),
+            services,
+            boot_timeout_ms: 5000,
+        };
+        let host = Host {
+            xcrun: self.dir.path().join("xcrun"),
+            idb: "/nonexistent/idb".into(),
+            launchd: self.dir.path().join("launchd"),
+        };
+        App::boot_on(
+            host,
+            &spec,
+            Path::new(&spec.app),
+            "name",
+            "Test".into(),
+            self.cancel.subscribe(),
+        )
+        .await
+    }
+
+    fn plist(&self) -> PathBuf {
+        let dir = format!("launchd/com.apple.CoreSimulator.SimDevice.{}", self.udid);
+        self.dir.path().join(dir).join("disabled.plist")
+    }
+
+    fn called(&self, prefix: &str) -> bool {
+        fs::read_to_string(self.dir.path().join("calls"))
+            .unwrap()
+            .lines()
+            .any(|l| l.starts_with(prefix))
+    }
+
+    /// The error of a boot that must fail and leave no simulator or file.
+    async fn boot_error(&self) -> String {
+        let error = self.boot(IosServices::Slim).await.err().unwrap();
+        assert!(matches!(error, Error::Tool(..)), "{error}");
+        assert!(!self.dir.path().join("device").exists());
+        assert!(!self.plist().exists());
+        error.to_string()
+    }
+}
+
+#[tokio::test]
+async fn slim_turns_services_off_before_the_boot_and_cleans_up() {
+    let f = Fixture::new("ok");
+    let (app, info) = f.boot(IosServices::Slim).await.unwrap();
+    let at_boot = fs::read_to_string(f.dir.path().join("at_boot")).unwrap();
+    let xml = roxmltree::Document::parse(&at_boot).unwrap();
+    let dict = xml.root_element().first_element_child().unwrap();
+    let items: Vec<_> = dict.children().filter(|n| n.is_element()).collect();
+    let labels: Vec<_> = items
+        .chunks(2)
+        .map(|pair| {
+            assert!(pair[0].has_tag_name("key") && pair[1].has_tag_name("true"));
+            pair[0].text().unwrap()
+        })
+        .collect();
+    assert_eq!(labels, slim::OFF);
+    assert_eq!(info["services"], "slim");
+    assert_eq!(info["services_off"], slim::OFF.len());
+
+    assert!(f.plist().exists());
+    app.shutdown().await.unwrap();
+    assert!(!f.plist().exists());
+}
+
+#[tokio::test]
+async fn full_services_write_nothing() {
+    let f = Fixture::new("ok");
+    let (app, info) = f.boot(IosServices::Full).await.unwrap();
+    assert!(!f.dir.path().join("at_boot").exists());
+    assert!(!f.called(&format!("simctl spawn {} launchctl", f.udid)));
+    assert!(info.get("services").is_none() && info.get("services_off").is_none());
+    app.shutdown().await.unwrap();
+    let mut launchd = fs::read_dir(f.dir.path().join("launchd")).unwrap();
+    assert!(launchd.next().is_none());
+}
+
+#[tokio::test]
+async fn an_unwritable_list_fails_before_the_boot() {
+    let f = Fixture::new("ok");
+    fs::remove_dir(f.dir.path().join("launchd")).unwrap();
+    fs::write(f.dir.path().join("launchd"), "not a folder").unwrap();
+    let error = f.boot_error().await;
+    assert!(error.starts_with("write disabled.plist: "), "{error}");
+    assert!(!f.called("simctl bootstatus"));
+}
+
+#[tokio::test]
+async fn a_runtime_that_ignores_the_list_is_not_called_slim() {
+    let error = Fixture::new("ignored").boot_error().await;
+    assert!(error.contains("did not turn off"), "{error}");
+}
+
+#[tokio::test]
+async fn a_failed_slim_boot_names_the_mode() {
+    let error = Fixture::new("no_boot").boot_error().await;
+    assert!(error.ends_with("boot failed (services: slim)"), "{error}");
+}
+
+#[tokio::test]
+async fn teardown_reports_a_list_it_cannot_remove() {
+    let f = Fixture::new("ok");
+    let (app, _) = f.boot(IosServices::Slim).await.unwrap();
+    fs::remove_file(f.plist()).unwrap();
+    fs::create_dir(f.plist()).unwrap();
+    let error = app.shutdown().await.unwrap_err().to_string();
+    assert!(error.starts_with("remove disabled.plist: "), "{error}");
+}
+
+#[test]
+fn needed_services_stay_on() {
+    for (i, label) in slim::OFF.iter().enumerate() {
+        // Labels go into the XML unescaped.
+        assert!(sim_spec::token(label), "{label}");
+        assert!(!slim::OFF[..i].contains(label), "{label} twice");
+    }
+    for name in [
+        "AccessibilityUIServer",
+        "CoreSimulator.bridge",
+        "InputUI",
+        "SpringBoard",
+        "TextInput.kbd",
+        "accountsd",
+        "appprotectiond",
+        "assetsd",
+        "backboardd",
+        "calaccessd",
+        "cfprefsd.xpc.daemon",
+        "contactsd",
+        "donotdisturbd",
+        "locationd",
+        "lsd",
+        "mobile.installd",
+        "nanoregistryd",
+        "nanoregistrylaunchd",
+        "nsurlsessiond",
+        "pasteboard.pasted",
+        "runningboardd",
+        "securityd",
+        "sharingd",
+        "sleepd",
+        "swcd",
+        "syslogd",
+        "tccd",
+        "trustd",
+        "usernotificationsd",
+    ] {
+        let label = format!("com.apple.{name}");
+        assert!(!slim::OFF.contains(&label.as_str()), "{label}");
+    }
+}
