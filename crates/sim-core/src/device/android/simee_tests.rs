@@ -667,6 +667,25 @@ async fn a_cancelled_screen_read_is_not_repeated() {
 }
 
 #[tokio::test]
+async fn a_cancelled_screen_read_with_failed_cleanup_reports_the_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, cancel) = watch::channel(false);
+    let app = stalling_app(dir.path(), 99, true, cancel);
+    let calls = || std::fs::read_to_string(dir.path().join("adb.calls")).unwrap_or_default();
+    let stop = async {
+        while !calls().contains("cat") {
+            sleep(Duration::from_millis(5)).await;
+        }
+        tx.send(true).unwrap();
+    };
+    let (read, ()) = tokio::join!(app.snapshot(), stop);
+    let error = read.err().unwrap().to_string();
+    assert!(error.contains(": cancelled, rmdir: "), "{error}");
+    assert_eq!(calls().matches("uiautomator").count(), 1);
+    assert!(app.read_retries().is_empty());
+}
+
+#[tokio::test]
 async fn a_failed_cleanup_is_repeated_and_keeps_the_stalled_command() {
     let dir = tempfile::tempdir().unwrap();
     let (_tx, cancel) = watch::channel(false);

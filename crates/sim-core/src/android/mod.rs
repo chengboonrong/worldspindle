@@ -117,6 +117,10 @@ impl Android {
         }
     }
 
+    pub(crate) fn cancelled(&self) -> bool {
+        *self.tools.cancel.borrow()
+    }
+
     pub fn discover(cancel: watch::Receiver<bool>) -> Result<Self> {
         Ok(Self {
             tools: Tools {
