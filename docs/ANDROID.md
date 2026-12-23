@@ -30,10 +30,10 @@ Logs are opt-in. Add `--pid 123` to capture the last 200 [logcat](https://develo
 | --- | --- |
 | Inventory completed, capture completed or scrcpy exited successfully | JSON and exit 0 |
 | Missing ADB, absent, ambiguous or offline target | UNSUPPORTED and exit 2 |
-| Incomplete boot, invalid data, nonzero command or cleanup failure | ERROR and exit 2 |
+| Incomplete boot, invalid data or nonzero command | ERROR and exit 2 |
 | Deadline or Ctrl+C | TIMEOUT, naming the command, or CANCELLED, and exit 2 |
 
-The runner never stops the AVD or the shared ADB server. Commands have a 15-second deadline, with separate limits of 12 seconds for UIAutomator, which itself waits up to 10 seconds for an idle screen, five seconds for copying its result, scratch directory operations and tool detection, and a 15-second startup allowance for mirroring. UIAutomator writes inside a newly created directory under `/data/local/tmp`. After successful creation the runner attempts to delete only its XML file and that directory on every result, including cancellation. A device disconnect or abrupt termination may leave files behind. A cleanup failure is an ERROR even when the read before it timed out; the message gives both. Check it before rerunning.
+The runner never stops the AVD or the shared ADB server. Commands have a 15-second deadline, with separate limits of 12 seconds for UIAutomator, which itself waits up to 10 seconds for an idle screen, five seconds for tool detection, and a 15-second startup allowance for mirroring. UIAutomator prints the screen tree straight back over ADB, so a read leaves no file on the device, even when it is cancelled or times out.
 
 ## Live emulator test
 
@@ -46,7 +46,7 @@ export ANDROID_SERIAL=emulator-5554
 cargo test --locked -p sim-cli --test android_live -- --include-ignored --nocapture
 ```
 
-[The live test](../apps/cli/tests/android_live.rs) requires one matching online emulator. It checks the emulator property and, in CI, API 35. It opens Android Settings, selects its process ID and runs the same CLI used by developers. If the UI tree lacks Settings during startup, it retries the launch up to twice. CLI errors, invalid evidence and cleanup failures fail immediately. The assertions cover the Settings package in the XML, a valid screenshot, a PID-scoped log file, manifest consistency, SHA-256 hashes, and removal of the temporary UI directory. An empty PID-filtered log is allowed. The test also hides scrcpy to verify that mirroring falls back to a screenshot with exit 2.
+[The live test](../apps/cli/tests/android_live.rs) requires one matching online emulator. It checks the emulator property and, in CI, API 35. It opens Android Settings, selects its process ID and runs the same CLI used by developers. If the UI tree lacks Settings during startup, it retries the launch up to twice. CLI errors and invalid evidence fail immediately. The assertions cover the Settings package in the XML, a valid screenshot, a PID-scoped log file, manifest consistency, SHA-256 hashes, and that the read left no files of its own in `/data/local/tmp`. An empty PID-filtered log is allowed. The test also hides scrcpy to verify that mirroring falls back to a screenshot with exit 2.
 
 ### Interactive mirror in CI
 
@@ -58,4 +58,4 @@ Both jobs then run the [mirror check](../apps/cli/tests/android_mirror.py) insid
 
 The comparison downsamples both frames to 96 × 96 RGB pixels. It allows a mean absolute channel error of 12 out of 255 for scaling and video compression. It rejects low-contrast frames and requires the launcher image to differ from the previous frame by more than the matching error plus 10. Run `python3 apps/cli/tests/android_mirror.py` with Pillow installed to test the comparison offline. The live check depends on the preceding Rust test leaving Settings open. It verifies one navigation action and keyboard quit on the two emulators. Physical devices, arbitrary app gestures and desktop platforms outside Linux are outside this check.
 
-Evidence stays in a temporary directory. The workflow uploads no screenshots, UI XML or logcat data. The test fails if the selected emulator is missing. The ordinary `cargo test --workspace --locked` command skips the live test and runs the offline suite, including the simulated-tool tests for timeouts, cancellation, quota limits, ambiguous targets and cleanup failures.
+Evidence stays in a temporary directory. The workflow uploads no screenshots, UI XML or logcat data. The test fails if the selected emulator is missing. The ordinary `cargo test --workspace --locked` command skips the live test and runs the offline suite, including the simulated-tool tests for timeouts, cancellation, quota limits, ambiguous targets and reads that return no tree.

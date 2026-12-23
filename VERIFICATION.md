@@ -418,3 +418,12 @@ The owner's private Flutter shop app ran against its local Supabase: sign in wit
 - An independent review found that a cancelled read whose cleanup failed was repeated, which hid the leaked directory. Fixed and tested; the live runs above came before that fix, which only changes the cancelled path.
 - The Greeter Android live test passed on 22 December on this branch, before today's review fix.
 - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 208 passed, 0 failed, 6 ignored.
+
+## MVP · Android screen reads leave no files on the device · 23 December 2026
+
+- **Change:** UIAutomator prints the tree over one ADB command instead of saving it, so a read that a step deadline or Ctrl+C drops has nothing to leave behind.
+- **Same tree, Simee, API 36:** seven rounds of the old and new reads on Android Settings gave byte-identical trees (median 2.08 s and 1.98 s).
+- **Killed reads, Simee, API 36:** `adb` was killed 0.3 s or 0.9 s into eight reads. The next read worked each time, and no file or UIAutomator process was left.
+- **Live capture test, Simee, API 36: PASS.** Greeter Android end-to-end test, Simee: **PASS** (321 s, host load 4.8 at start, 5.3 at end). Only documentation changed after these runs.
+- `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 207 passed, 0 failed, 6 ignored. An independent review found no code defects and three outdated lines in `docs/ANDROID.md`, now fixed.
+- **Not covered at the time of writing:** API 35, which the CI emulator jobs run, and the private shop app on this change.

@@ -289,17 +289,14 @@ impl App {
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
         // While a window changes, UIAutomator can print "null root node" and
-        // write no tree, and an ADB command can stall on a healthy emulator.
+        // no tree, and an ADB command can stall on a healthy emulator.
         // Reading changes nothing, so read up to three times before giving up.
-        // A cancelled read is never repeated, even when its cleanup failed.
         let mut tries = 1;
         loop {
             match self.android.ui(&self.serial).await {
-                Err(
-                    e @ (AndroidError::Invalid("XML")
-                    | AndroidError::Timeout(_)
-                    | AndroidError::Cleanup(_)),
-                ) if tries < 3 && !self.android.cancelled() => {
+                Err(e @ (AndroidError::Invalid("XML") | AndroidError::Timeout(_)))
+                    if tries < 3 && !self.android.cancelled() =>
+                {
                     tries += 1;
                     self.retries.borrow_mut().push(e.to_string());
                     sleep(Duration::from_millis(250)).await;
