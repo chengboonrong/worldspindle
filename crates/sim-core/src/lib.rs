@@ -3,6 +3,7 @@ mod adapters;
 pub mod android;
 mod backend;
 mod device;
+mod http_proxy;
 mod journal;
 pub mod lab;
 mod process;

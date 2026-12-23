@@ -32,19 +32,19 @@ pub(crate) struct Event {
 /// Set once when the resource binds, so a proxy can find its upstream.
 pub(crate) type Endpoint = Arc<OnceLock<SocketAddr>>;
 pub(crate) type Task = JoinHandle<io::Result<()>>;
-type Events = UnboundedSender<Event>;
+pub(crate) type Events = UnboundedSender<Event>;
 
 const MAX_BODY: usize = 4096;
 const MAX_REPLY: usize = 16384;
 const MAX_EXCHANGES: usize = 256;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 fn unavailable(e: impl ToString) -> AdapterError {
     AdapterError::Unavailable(e.to_string())
 }
-fn emit(events: &Events, origin: &str, kind: &'static str, payload: Value) {
+pub(crate) fn emit(events: &Events, origin: &str, kind: &'static str, payload: Value) {
     let occurred_at = wall_ns();
     let origin = origin.into();
     let _ = events.send(Event {
@@ -55,11 +55,17 @@ fn emit(events: &Events, origin: &str, kind: &'static str, payload: Value) {
     });
 }
 
-fn start<F>(endpoint: &Endpoint, serve: impl FnOnce(TcpListener) -> F) -> Result<Task>
+/// Binds `port` on loopback, or a free one if it is 0.
+pub(crate) fn start<F>(
+    endpoint: &Endpoint,
+    port: u16,
+    serve: impl FnOnce(TcpListener) -> F,
+) -> Result<Task>
 where
     F: Future<Output = io::Result<()>> + Send + 'static,
 {
-    let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(unavailable)?;
+    let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .map_err(|e| unavailable(format!("127.0.0.1:{port}: {e}")))?;
     socket.set_nonblocking(true).map_err(unavailable)?;
     let listener = TcpListener::from_std(socket).map_err(unavailable)?;
     let addr = listener.local_addr().map_err(unavailable)?;
@@ -109,7 +115,7 @@ impl Adapter for TcpPrinter {
     fn provision(&mut self) -> Result<()> {
         let (id, seed) = (self.id.clone(), self.seed);
         let (jobs, events) = (self.jobs.clone(), self.events.clone());
-        self.task = Some(start(&self.endpoint, move |l| {
+        self.task = Some(start(&self.endpoint, 0, move |l| {
             print_jobs(l, id, seed, jobs, events)
         })?);
         Ok(())
@@ -218,7 +224,7 @@ impl Adapter for HttpPayment {
     fn provision(&mut self) -> Result<()> {
         let (id, currency) = (self.id.clone(), self.currency.clone());
         let (ledger, events) = (self.ledger.clone(), self.events.clone());
-        self.task = Some(start(&self.endpoint, move |l| {
+        self.task = Some(start(&self.endpoint, 0, move |l| {
             serve_payments(l, id, currency, ledger, events)
         })?);
         Ok(())
@@ -414,7 +420,7 @@ impl Adapter for Proxy {
             .copied()
             .ok_or_else(|| unavailable("upstream is not provisioned"))?;
         let (id, link, events) = (self.id.clone(), self.link.clone(), self.events.clone());
-        self.task = Some(start(&self.endpoint, move |l| {
+        self.task = Some(start(&self.endpoint, 0, move |l| {
             relay(l, upstream, id, link, events)
         })?);
         Ok(())
@@ -709,7 +715,11 @@ mod tests {
             id: "drop".into(),
             resource: id("link"),
             effect: "drop_response".into(),
-            params: Params { count: 1 },
+            params: Params {
+                count: 1,
+                method: None,
+                path: None,
+            },
         };
         link.execute(Request::Inject(&fault)).unwrap();
         let (direct, via) = (pay.endpoint().unwrap(), link.endpoint().unwrap());

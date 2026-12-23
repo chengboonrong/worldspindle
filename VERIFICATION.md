@@ -427,3 +427,11 @@ The owner's private Flutter shop app ran against its local Supabase: sign in wit
 - **Live capture test, Simee, API 36: PASS.** Greeter Android end-to-end test, Simee: **PASS** (321 s, host load 4.8 at start, 5.3 at end). Only documentation changed after these runs.
 - `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 207 passed, 0 failed, 6 ignored. An independent review found no code defects and three outdated lines in `docs/ANDROID.md`, now fixed.
 - **Not covered at the time of writing:** API 35, which the CI emulator jobs run, and the private shop app on this change.
+
+## MVP · A proxy that loses one chosen reply · 23 December 2026
+
+- **Change:** `http-fault-proxy` passes an app's HTTP traffic to its local backend and can lose the reply to the next request with a given method and path ([ADR 0012](docs/adr/0012-lose-a-chosen-reply.md)).
+- **End to end, no device:** a test client that repeats an unanswered order leaves two rows in a test shop. The scenario sees the lost reply, then `count_equals: 1` fails and `count_equals: 2` passes. The fault is restored, the port is free again and the evidence holds no header or query.
+- **Negative tests:** other methods and paths, an unreachable backend, a reply cut short, an app that hangs up first, tunnels, a busy port, and worlds with shared, chained or non-loopback targets.
+- **New dependencies:** `hyper`, `hyper-util`, `http-body-util` and seven crates they need, all MIT or MIT/Apache-2.0, with no advisory in OSV on this date. No existing crate changed version.
+- **Not covered:** any real app, emulator or simulator through the proxy.

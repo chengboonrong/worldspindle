@@ -92,6 +92,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
             ));
         }
     }
+    ports(&world)?;
     for (actor, kind) in &world.actors {
         if world.resources.contains_key(&ResourceId(actor.0.clone())) {
             return Err(invalid("actors", "actor/resource ID collision"));
@@ -176,8 +177,46 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
         root: root.to_owned(),
     })
 }
+/// The app reaches the backend through a proxy, and assertions read it directly.
+/// Proxies never chain, so they cannot loop.
+fn ports(world: &World) -> Result<()> {
+    let mut listening = BTreeSet::new();
+    for (id, resource) in &world.resources {
+        if let Resource::HttpFaultProxy { listen, .. } = resource
+            && !listening.insert(*listen)
+        {
+            return Err(invalid(
+                &format!("resources.{id}.config.listen"),
+                "another proxy listens on this port",
+            ));
+        }
+    }
+    for (id, resource) in &world.resources {
+        let (key, port) = match resource {
+            Resource::HttpFaultProxy { upstream_port, .. } => ("upstream_port", upstream_port),
+            Resource::HttpJson(backend) => ("port", &backend.port),
+            _ => continue,
+        };
+        if listening.contains(port) {
+            return Err(invalid(
+                &format!("resources.{id}.config.{key}"),
+                "this is a proxy's port; use the backend's own",
+            ));
+        }
+    }
+    Ok(())
+}
 fn boot(ms: u64) -> bool {
     (10_000..=600_000).contains(&ms)
+}
+/// A request to match: an HTTP method and a path without its query.
+fn target(method: &str, path: &str) -> bool {
+    ["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&method)
+        && path.starts_with('/')
+        && path.len() <= 1024
+        && path
+            .bytes()
+            .all(|c| c.is_ascii_graphic() && !b"?#".contains(&c))
 }
 /// A relative path inside the package, with no hidden or symlinked component.
 fn package_file(root: &Path, name: &str, ext: &str) -> Result<PathBuf> {
@@ -527,13 +566,27 @@ impl Parser<'_> {
                     "invalid, duplicate or overlapping fault",
                 )?;
                 let effect = match w.resources.get(&f.resource) {
-                    Some(Resource::TcpFaultProxy { .. }) => "drop_response",
+                    Some(Resource::TcpFaultProxy { .. } | Resource::HttpFaultProxy { .. }) => {
+                        "drop_response"
+                    }
                     Some(r) if r.is_payment() => "capture_then_drop_response",
                     _ => "",
                 };
                 check(
                     !effect.is_empty() && f.effect == effect && (1..=256).contains(&f.params.count),
                     "invalid fault resource, effect or count",
+                )?;
+                let http = matches!(
+                    w.resources.get(&f.resource),
+                    Some(Resource::HttpFaultProxy { .. })
+                );
+                check(
+                    match (&f.params.method, &f.params.path) {
+                        (Some(method), Some(path)) => http && target(method, path),
+                        (None, None) => !http,
+                        _ => false,
+                    },
+                    "http-fault-proxy needs params.method and params.path (no query); other faults take neither",
                 )?;
                 self.active = Some(f.id.clone());
             }

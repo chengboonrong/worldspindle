@@ -322,6 +322,39 @@
             "type": "object",
             "properties": {
               "adapter": {
+                "const": "http-fault-proxy"
+              },
+              "config": {
+                "type": "object",
+                "properties": {
+                  "listen": {
+                    "type": "integer",
+                    "minimum": 1024,
+                    "maximum": 65535
+                  },
+                  "upstream_port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "listen",
+                  "upstream_port"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "adapter",
+              "config"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "adapter": {
                 "const": "http-json"
               },
               "config": {

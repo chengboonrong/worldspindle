@@ -37,3 +37,33 @@ The [Greeter orders example](DEVICES.md#run-the-example) runs this on both platf
 - **Evidence.** The report and journal keep the row count and the first 20 matching rows. Secrets are masked; other fields are stored as returned, so use test data.
 - **Duplicates.** `count_equals` passes at the first read that matches. To catch a duplicate, assert after the app has finished, not while it may still be retrying.
 - **Test data.** Worldspindle does not reset or seed the backend. Filter on a value unique to the scenario, or start from a clean database.
+
+## Losing a reply
+
+An `http-fault-proxy` sits between the app and its backend. It can lose the reply to one chosen request after the backend has handled it, as a bad connection does ([ADR 0012](adr/0012-lose-a-chosen-reply.md)). Point the app at `listen`, and `http-json` at the backend's own port:
+
+```yaml
+resources:
+  network:
+    adapter: http-fault-proxy
+    config: {listen: 18473, upstream_port: 18474}
+  shop:
+    adapter: http-json
+    config: {port: 18474, queries: {orders: {path: /orders}}}
+```
+
+```yaml
+- id: lose_reply
+  inject_fault: {id: lost_reply, resource: network, effect: drop_response, params: {method: POST, path: /orders}}
+# ... the app places the order ...
+- id: reply_was_lost
+  wait_for: {event: proxy.response_dropped, timeout_ms: 10000, filter: {path: /orders, status: 201}}
+- id: network_back
+  restore: {fault: lost_reply}
+```
+
+- **Always wait for `proxy.response_dropped`.** Injecting the fault does not prove that a request matched. Without this step, a wrong path would let the scenario pass with no fault at all.
+- **Which request.** The method and the exact path, without the query. The fault takes the next `count` matching requests (default 1) that arrive while it is on. A request that gets no complete answer from the backend, or that the app gives up on first, does not count.
+- **What the app sees.** The connection closes with no reply. Some HTTP clients then send the request again by themselves; the backend's rows show it.
+- **Limits.** Plain HTTP/1.1 on `127.0.0.1`, up to 64 connections and 60 s for an answer to begin. If the backend cannot be reached the app gets a 502. WebSocket and `CONNECT` get a 501.
+- **Evidence.** The journal records the method, path and status, never the query, headers or body. The path is stored, so avoid secrets in it.

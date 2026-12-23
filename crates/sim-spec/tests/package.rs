@@ -903,3 +903,71 @@ fn http_json_reads_named_queries_on_this_host_only() {
         assert!(load(&good, assert).is_err(), "{assert}");
     }
 }
+
+#[test]
+fn http_fault_proxy_names_its_ports_and_the_request_to_lose() {
+    let tmp = tempfile::tempdir().unwrap();
+    let load = |proxies: &str, shop: u16, fault: &str| {
+        let world = format!(
+            "sws_version: \"0.1.0\"\nmetadata: {{id: w, name: W, version: \"1\"}}\nworld: {{seed: 1, clock: monotonic, isolation: local}}\nactors: {{till: {{adapter: synthetic-cashier, config: {{payment_resource: pay, printer_resource: ink}}}}}}\nresources:\n  pay: {{adapter: http-payment-sandbox, config: {{currency: MYR}}}}\n  tcp: {{adapter: tcp-fault-proxy, config: {{upstream: pay}}}}\n  ink: {{adapter: synthetic-printer, config: {{encoding: escpos}}}}\n  shop: {{adapter: http-json, config: {{port: {shop}, queries: {{orders: {{path: /orders}}}}}}}}\n{proxies}scenarios: [case.yaml]\n"
+        );
+        fs::write(tmp.path().join("world.yaml"), world).unwrap();
+        let case = format!(
+            "sws_version: \"0.1.0\"\nid: c\nsteps:\n  - {{id: a, inject_fault: {{id: lost, {fault}}}}}\n"
+        );
+        fs::write(tmp.path().join("case.yaml"), case).unwrap();
+        sim_spec::load(tmp.path().join("world.yaml"))
+    };
+    let proxy = |id: &str, config: &str| {
+        format!("  {id}: {{adapter: http-fault-proxy, config: {{{config}}}}}\n")
+    };
+    let net = proxy("net", "listen: 8080, upstream_port: 9090");
+    let on = |params: &str| format!("resource: net, effect: drop_response, params: {{{params}}}");
+    let good = on("method: POST, path: /orders");
+    load(&net, 9090, &good).unwrap();
+    load(&net, 9090, &on("method: POST, path: /orders, count: 2")).unwrap();
+    let two = net.clone() + &proxy("other", "listen: 8081, upstream_port: 9090");
+    load(&two, 9090, &good).unwrap();
+
+    for config in [
+        "listen: 8080",
+        "upstream_port: 9090",
+        "listen: 80, upstream_port: 9090",
+        "listen: 0, upstream_port: 9090",
+        "listen: 8080, upstream_port: 0",
+        "listen: 8080, upstream_port: 70000",
+        "listen: 8080, upstream_port: 9090, host: example.com",
+        "listen: 8080, upstream_port: 8080",
+    ] {
+        assert!(
+            load(&proxy("net", config), 9090, &good).is_err(),
+            "{config}"
+        );
+    }
+    for (other, shop) in [
+        ("listen: 8080, upstream_port: 9091", 9090),
+        ("listen: 8081, upstream_port: 8080", 9090),
+        // Reading through the proxy could itself lose a reply.
+        ("listen: 8081, upstream_port: 9090", 8080),
+    ] {
+        let both = net.clone() + &proxy("other", other);
+        assert!(load(&both, shop, &good).is_err(), "{other} {shop}");
+    }
+    for fault in [
+        "resource: net, effect: drop_response".into(),
+        "resource: net, effect: capture_then_drop_response, params: {method: POST, path: /orders}"
+            .into(),
+        "resource: tcp, effect: drop_response, params: {method: POST, path: /orders}".into(),
+        on("method: POST"),
+        on("path: /orders"),
+        on("method: post, path: /orders"),
+        on("method: CONNECT, path: /orders"),
+        on("method: POST, path: orders"),
+        on("method: POST, path: \"/orders?a=1\""),
+        on("method: POST, path: \"/a b\""),
+        on("method: POST, path: /orders, count: 0"),
+        on("method: POST, path: /orders, host: example.com"),
+    ] {
+        assert!(load(&net, 9090, &fault).is_err(), "{fault}");
+    }
+}

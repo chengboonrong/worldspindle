@@ -1,6 +1,6 @@
 # First MVP: several devices, one failure, one checked result
 
-Status: draft for the owner's approval, 23 December 2026. If approved, it replaces the MVP paragraph in `ROADMAP.md`.
+Status: approved by the owner on 23 December 2026. The public example app comes first.
 
 ## Promise
 
@@ -16,7 +16,7 @@ Existing tools already cover single-app UI flows. On 23 December 2026 a private 
 | --- | --- |
 | Two app actors in one scenario, with barriers | Works (Greeter on Android and iOS) |
 | Check stored results in a local backend | Works (`http-json`, read-only) |
-| Lose the response to one chosen request from a real app | **Missing.** The fault proxy only reaches our own payment sandbox |
+| Lose the response to one chosen request from a real app | The proxy exists (`http-fault-proxy`, [ADR 0012](adr/0012-lose-a-chosen-reply.md)); not yet run with a real app |
 | A report that shows the fault, both devices and the stored result in time order | Partly: the journal has the events, there is no readable summary |
 | A downloadable macOS build and a quick start | Missing for app testing |
 

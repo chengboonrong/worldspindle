@@ -72,7 +72,8 @@ Deferred primitives: `branch`, `repeat`, `capture`, `checkpoint`.
 - **v0.1 in-process**: `payment-sandbox` (`currency`), `synthetic-printer` (`encoding: escpos`).
 - **v0.3 loopback protocol** ([ADR 0004](docs/adr/0004-protocol-resources.md)): `http-payment-sandbox` (`currency`), `escpos-tcp-printer` (`{}`), `tcp-fault-proxy` (`upstream`, which must name an `http-payment-sandbox`).
 - **Existing backend** ([ADR 0011](docs/adr/0011-backend-outcome-checks.md), [docs/BACKEND.md](docs/BACKEND.md)): `http-json` (`port`, `headers?`, `queries`) reads JSON rows with GET from a backend already running on this host. It cannot name another host and takes no faults.
-- **Fault effects**: `capture_then_drop_response` on either payment sandbox; `drop_response` on `tcp-fault-proxy`, scoped to traffic sent through it.
+- **Proxy to an existing backend** ([ADR 0012](docs/adr/0012-lose-a-chosen-reply.md), [docs/BACKEND.md](docs/BACKEND.md#losing-a-reply)): `http-fault-proxy` (`listen`, 1024 to 65535; `upstream_port`). It listens on and forwards to `127.0.0.1` only. Listen ports are unique, and neither another proxy nor `http-json` may point at one.
+- **Fault effects**: `capture_then_drop_response` on either payment sandbox; `drop_response` on `tcp-fault-proxy`, scoped to traffic sent through it; `drop_response` on `http-fault-proxy`, which requires `params: {method, path, count?}` (`count` defaults to 1) and loses the reply to the next matching requests.
 - **Assertion queries**: `captures` on payment sandboxes, `receipts` on printers, the declared query names on `http-json`.
 
 ## Operators and outcomes
