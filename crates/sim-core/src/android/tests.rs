@@ -48,7 +48,7 @@ async fn process_deadline_cancellation_and_output_cap() {
     let deadline = tools
         .run(&tools.adb, &["10"], 5, Duration::from_millis(20), true)
         .await;
-    assert!(matches!(deadline, Err(Error::Timeout)));
+    assert!(matches!(deadline, Err(Error::Timeout(_))));
     assert!(matches!(
         tools
             .run(

@@ -52,6 +52,8 @@ pub(crate) struct App {
     serial: String,
     component: String,
     instance: RefCell<Option<Instance>>,
+    /// Why each repeated screen read was repeated. The cleanup record lists them.
+    retries: RefCell<Vec<String>>,
 }
 
 enum Instance {
@@ -107,6 +109,7 @@ impl App {
             serial,
             component: String::new(),
             instance: RefCell::new(Some(instance)),
+            retries: RefCell::default(),
         };
         match app.prepare(spec, apk, log, cancel).await {
             Ok((component, mut info)) => {
@@ -286,15 +289,22 @@ impl App {
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
         // While a window changes, UIAutomator can print "null root node" and
-        // write no tree. Read up to three times before giving up.
+        // write no tree, and an ADB command can stall on a healthy emulator.
+        // Reading changes nothing, so read up to three times before giving up.
+        // A cancelled read is never repeated, even when its cleanup failed.
         let mut tries = 1;
         loop {
             match self.android.ui(&self.serial).await {
-                Err(AndroidError::Invalid("XML")) if tries < 3 => {
+                Err(
+                    e @ (AndroidError::Invalid("XML")
+                    | AndroidError::Timeout(_)
+                    | AndroidError::Cleanup(_)),
+                ) if tries < 3 && !self.android.cancelled() => {
                     tries += 1;
+                    self.retries.borrow_mut().push(e.to_string());
                     sleep(Duration::from_millis(250)).await;
                 }
-                xml => return parse(&xml.map_err(adb_err("UIAutomator"))?),
+                xml => return parse(&xml.map_err(adb_err("read screen"))?),
             }
         }
     }
@@ -420,6 +430,10 @@ impl App {
                 result
             }
         }
+    }
+
+    pub fn read_retries(&self) -> Vec<String> {
+        self.retries.borrow().clone()
     }
 
     async fn stop_sdk(&self, mut child: Child) -> Result<Value> {

@@ -13,7 +13,7 @@
 //! `fake-offscreen` shows it with an empty frame in those reads instead,
 //! `fake-noscreen` never reports a screen frame once launched,
 //! `fake-nolog` fails to read the action log,
-//! `fake-stuck` never finishes shutting down,
+//! `fake-stuck` repeats a screen read and never finishes shutting down,
 //! `fake-leak` is cancelled during boot and then fails to clean up, and
 //! `fake-slow-leak` is `fake-slow` that fails to clean up once cancelled.
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot};
@@ -334,6 +334,10 @@ impl Fake {
             s.cursor = start;
         }
         Ok(())
+    }
+    pub fn read_retries(&self) -> Vec<String> {
+        let stuck = self.kind == "fake-stuck";
+        stuck.then(|| "stalled".into()).into_iter().collect()
     }
     pub fn shutdown(&self) -> Result<Value> {
         if self.kind == "fake-stuck" {

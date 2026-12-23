@@ -31,9 +31,9 @@ Logs are opt-in. Add `--pid 123` to capture the last 200 [logcat](https://develo
 | Inventory completed, capture completed or scrcpy exited successfully | JSON and exit 0 |
 | Missing ADB, absent, ambiguous or offline target | UNSUPPORTED and exit 2 |
 | Incomplete boot, invalid data, nonzero command or cleanup failure | ERROR and exit 2 |
-| Deadline or Ctrl+C | TIMEOUT or CANCELLED and exit 2 |
+| Deadline or Ctrl+C | TIMEOUT, naming the command, or CANCELLED, and exit 2 |
 
-The runner never stops the AVD or the shared ADB server. Commands have a 15-second deadline, with separate five-second limits for scratch directory operations and tool detection, and a 15-second startup allowance for mirroring. UIAutomator writes inside a newly created directory under `/data/local/tmp`. After successful creation the runner attempts to delete only its XML file and that directory on every result, including cancellation. A device disconnect or abrupt termination may leave files behind. Check the reported cleanup error before rerunning.
+The runner never stops the AVD or the shared ADB server. Commands have a 15-second deadline, with separate limits of 12 seconds for UIAutomator, which itself waits up to 10 seconds for an idle screen, five seconds for copying its result, scratch directory operations and tool detection, and a 15-second startup allowance for mirroring. UIAutomator writes inside a newly created directory under `/data/local/tmp`. After successful creation the runner attempts to delete only its XML file and that directory on every result, including cancellation. A device disconnect or abrupt termination may leave files behind. A cleanup failure is an ERROR even when the read before it timed out; the message gives both. Check it before rerunning.
 
 ## Live emulator test
 

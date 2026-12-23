@@ -408,3 +408,13 @@ The owner's private Flutter shop app ran against its local Supabase: sign in wit
 - Android step limits were raised to 30 s: each UI read takes about 2 s on Simee, and typing took up to 14 s.
 - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 203 passed, 0 failed, 6 ignored.
 - Not covered: the Greeter live tests on this change, the Android SDK emulator, and hosted CI for the shop app.
+
+## MVP · Stalled Android screen reads are repeated and reported · 23 December 2026
+
+- **Frozen reads, Simee: PASS** (sign-in on the private shop app, host load 2.84 at start, 3.09 at end). A test `adb` wrapper froze the 4th and 9th copy of the UI tree for 60 s. The run passed, and `screen_read_retries` listed `read UI hierarchy timed out` twice.
+- **Shop order with backend checks, Simee: PASS** (load 3.15 at start, 2.72 at end), against a disposable local Supabase, not the owner's database. Exactly one order stored with the expected total, item total, status, address and phone. No retries were needed.
+- **Earlier failures:** the first frozen-read attempt failed at launch with `am start: launch not confirmed`. The cause was the test build, not this change: the rebuilt shop app had lost its Impeller opt-out, and with Impeller it draws no frame on the Simee emulator, so UIAutomator returns `null root node`. On 22 December an order run failed with empty screen reads on an overloaded host (load around 900). That cause is not confirmed and this change does not address it.
+- **Not proven:** the cause of the original `UIAutomator: command timed out` hang. The live run shows recovery from an injected stall only.
+- An independent review found that a cancelled read whose cleanup failed was repeated, which hid the leaked directory. Fixed and tested; the live runs above came before that fix, which only changes the cancelled path.
+- The Greeter Android live test passed on 22 December on this branch, before today's review fix.
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 208 passed, 0 failed, 6 ignored.

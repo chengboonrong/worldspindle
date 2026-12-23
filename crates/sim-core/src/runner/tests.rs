@@ -1652,6 +1652,8 @@ async fn a_device_that_will_not_stop_is_quarantined() {
     );
     assert_eq!(rep.cleanup[0]["quarantined"], true);
     assert!(rep.errors.iter().any(|e| e.contains("phone cleanup")));
+    // Repeated reads are reported even when shutdown fails.
+    assert_eq!(rep.cleanup[0]["screen_read_retries"], json!(["stalled"]));
 }
 
 #[tokio::test]

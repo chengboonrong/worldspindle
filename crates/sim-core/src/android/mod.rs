@@ -18,6 +18,10 @@ use tokio::sync::watch;
 
 const SMALL: u64 = 64 * 1024;
 const MIB: u64 = 1024 * 1024;
+/// UIAutomator itself waits up to 10 s for the screen to go idle.
+const DUMP_LIMIT: Duration = Duration::from_secs(12);
+/// Copying the tree back takes milliseconds, so more than this is a stall.
+const COPY_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 
 #[derive(Debug, Error)]
 pub enum AndroidError {
@@ -29,8 +33,8 @@ pub enum AndroidError {
     Invalid(&'static str),
     #[error("tool exited unsuccessfully (code {0:?})")]
     Exit(Option<i32>),
-    #[error("command timed out")]
-    Timeout,
+    #[error("{0} timed out")]
+    Timeout(&'static str),
     #[error("output exceeded the size limit")]
     Overflow,
     #[error("cancelled")]
@@ -53,7 +57,8 @@ use AndroidError as Error;
 impl AndroidError {
     fn at(self, step: &'static str) -> Self {
         match self {
-            Self::Cancelled | Self::Timeout => self,
+            Self::Cancelled => self,
+            Self::Timeout(_) => Self::Timeout(step),
             _ => Self::Step {
                 step,
                 source: Box::new(self),
@@ -110,6 +115,10 @@ impl Android {
                 cancel,
             },
         }
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        *self.tools.cancel.borrow()
     }
 
     pub fn discover(cancel: watch::Receiver<bool>) -> Result<Self> {
@@ -232,21 +241,25 @@ impl Android {
         if *adb.cancel.borrow() {
             return Err(Error::Cancelled);
         }
-        adb.run(
-            &adb.adb,
-            &["-s", id, "shell", "mkdir", &dir],
-            SMALL,
-            Duration::from_secs(5),
-            false,
-        )
-        .await
-        .map_err(|e| e.at("create UI directory"))?;
+        // Cleanup finishes even when the run was cancelled.
+        let limit = Duration::from_secs(5);
+        let rmdir = ["-s", id, "shell", "rmdir", &dir];
+        let mkdir = ["-s", id, "shell", "mkdir", &dir];
+        if let Err(e) = adb.run(&adb.adb, &mkdir, SMALL, limit, false).await {
+            // A stalled mkdir may still have created the directory.
+            if matches!(e, Error::Timeout(_)) {
+                let _ = adb.run(&adb.adb, &rmdir, SMALL, limit, false).await;
+            }
+            return Err(e.at("create UI directory"));
+        }
         let result = async {
-            adb.adb(&["-s", id, "shell", "uiautomator", "dump", &file], SMALL)
+            let dump = ["-s", id, "shell", "uiautomator", "dump", &file];
+            adb.run(&adb.adb, &dump, SMALL, DUMP_LIMIT, true)
                 .await
                 .map_err(|e| e.at("UIAutomator"))?;
+            let copy = ["-s", id, "exec-out", "cat", &file];
             let xml = adb
-                .adb(&["-s", id, "exec-out", "cat", &file], 4 * MIB)
+                .run(&adb.adb, &copy, 4 * MIB, COPY_LIMIT, true)
                 .await
                 .map_err(|e| e.at("read UI hierarchy"))?;
             validate_ui(&xml)?;
@@ -254,23 +267,21 @@ impl Android {
         }
         .await;
         // Ctrl+C never suppresses cleanup after lease acquisition.
-        let mut failed = false;
-        for args in [
-            vec!["-s", id, "shell", "rm", "-f", &file],
-            vec!["-s", id, "shell", "rmdir", &dir],
-        ] {
-            if adb
-                .run(&adb.adb, &args, SMALL, Duration::from_secs(5), false)
-                .await
-                .is_err()
-            {
-                failed = true;
+        let rm = ["-s", id, "shell", "rm", "-f", &file];
+        let mut failed = Vec::new();
+        for (step, args) in [("rm", &rm[..]), ("rmdir", &rmdir)] {
+            if let Err(e) = adb.run(&adb.adb, args, SMALL, limit, false).await {
+                failed.push(e.at(step).to_string());
             }
         }
-        if failed {
-            return Err(Error::Cleanup(dir));
+        if failed.is_empty() {
+            return result;
         }
-        result
+        // Keep what went wrong first: it is usually why cleanup failed too.
+        if let Err(e) = result {
+            failed.insert(0, e.to_string());
+        }
+        Err(Error::Cleanup(format!("{dir}: {}", failed.join(", "))))
     }
 
     pub async fn capture(&self, id: &str, pid: Option<NonZeroU32>, out: &Path) -> Result<Value> {
@@ -332,7 +343,7 @@ impl Android {
                         json!({"mode":"scrcpy","serial":id,"status":"process_exited","max_seconds":seconds}),
                     );
                 }
-                Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
+                Err(e @ (Error::Cancelled | Error::Timeout(_))) => return Err(e.at("scrcpy")),
                 Err(e) => e.to_string(),
             }
         } else {

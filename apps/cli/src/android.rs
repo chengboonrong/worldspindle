@@ -62,7 +62,7 @@ pub async fn run(command: AndroidCommand) -> ExitCode {
             let status = match err {
                 AndroidError::Missing | AndroidError::Target => "UNSUPPORTED",
                 AndroidError::Cancelled => "CANCELLED",
-                AndroidError::Timeout => "TIMEOUT",
+                AndroidError::Timeout(_) => "TIMEOUT",
                 _ => "ERROR",
             };
             eprintln!("{status} {err}");
