@@ -73,48 +73,69 @@ async fn process_deadline_cancellation_and_output_cap() {
     ));
 }
 
+/// An `adb` that records its arguments, then runs `body`.
 #[cfg(unix)]
-#[tokio::test]
-async fn cancelling_a_live_dump_releases_its_directory() {
-    let temp = tempfile::tempdir().unwrap();
-    let adb = temp.path().join("adb");
+fn fake_adb(dir: &Path, body: &str) -> (Android, watch::Sender<bool>) {
+    let adb = dir.join("adb");
     crate::write_executable(
         &adb,
-        r#"#!/bin/sh
-set -eu
-echo "$*" >> "$0.calls"
-case "$4" in
- mkdir|rm|rmdir) exit 0;;
- uiautomator) exec /bin/sleep 10;;
- *) exit 11;;
-esac
-"#,
+        &format!("#!/bin/sh\necho \"$*\" >> \"$0.calls\"\n{body}\n"),
     );
     let (tx, cancel) = watch::channel(false);
-    let android = Android {
-        tools: Tools {
-            adb,
-            scrcpy: None,
-            cancel,
-        },
-    };
+    (Android::with_adb(adb, cancel), tx)
+}
+
+#[cfg(unix)]
+const DUMP: &str = "-s emulator-5554 shell uiautomator dump /proc/self/fd/1 | cat\n";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_and_dropped_reads_leave_nothing_to_remove() {
+    let temp = tempfile::tempdir().unwrap();
+    let (android, tx) = fake_adb(temp.path(), "exec /bin/sleep 10");
     let record = || fs::read_to_string(temp.path().join("adb.calls")).unwrap_or_default();
-    let interrupt = async {
-        while !record().contains("uiautomator dump") {
+    let started = |n: usize| async move {
+        while record().lines().count() < n {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tx.send(true).unwrap();
     };
-    let (result, trigger) = tokio::join!(
-        android.ui("emulator-5554"),
-        tokio::time::timeout(Duration::from_secs(3), interrupt)
-    );
-    trigger.unwrap();
+    // A step deadline drops the read.
+    tokio::select! {
+        _ = android.ui("emulator-5554") => panic!("the read must still be running"),
+        () = started(1) => {}
+    }
+    let (result, ()) = tokio::join!(android.ui("emulator-5554"), async {
+        started(2).await;
+        tx.send(true).unwrap();
+    });
     assert!(matches!(result, Err(Error::Cancelled)));
-    let output = record();
-    let calls: Vec<&str> = output.lines().collect();
-    assert_eq!(calls.len(), 4);
-    let dir = calls[0].split_ascii_whitespace().last().unwrap();
-    assert!(calls[2].ends_with(&format!("rm -f {dir}/ui.xml")));
-    assert!(calls[3].ends_with(&format!("rmdir {dir}")));
+    // The device was only ever asked to print the tree, never to store it.
+    assert_eq!(record(), DUMP.repeat(2));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_complete_printed_tree_is_accepted() {
+    let tree = r#"<hierarchy><node text="&lt;/hierarchy&gt; 你好"/></hierarchy>"#;
+    for (printed, expected) in [
+        (
+            format!("{tree}UI hierchary dumped to: /proc/self/fd/1"),
+            Some(tree),
+        ),
+        (tree[..tree.len() - 1].into(), None),
+        (
+            "ERROR: null root node returned by UiTestAutomationBridge.".into(),
+            None,
+        ),
+        (String::new(), None),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("out"), &printed).unwrap();
+        let (android, _tx) = fake_adb(temp.path(), r#"cat "${0%/*}/out""#);
+        match (android.ui("emulator-5554").await, expected) {
+            (Ok(xml), Some(tree)) => assert_eq!(xml, tree.as_bytes()),
+            (Err(Error::Invalid("XML")), None) => {}
+            (got, _) => panic!("{printed}: {got:?}"),
+        }
+    }
 }

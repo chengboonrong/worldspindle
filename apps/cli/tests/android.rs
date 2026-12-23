@@ -21,11 +21,9 @@ case "$*" in
     echo "physical-test device";;
  "-s emulator-5554 shell getprop sys.boot_completed") echo "${BOOT:-1}";;
  "-s emulator-5554 exec-out screencap -p") /bin/cat "$STUB/frame";;
- "-s emulator-5554 shell mkdir /data/local/tmp/worldspindle-"*) exit "${MKDIR:-0}";;
- "-s emulator-5554 shell uiautomator dump /data/local/tmp/worldspindle-"*) exit "${DUMP:-0}";;
- "-s emulator-5554 exec-out cat /data/local/tmp/worldspindle-"*) echo '<hierarchy><node text="Pay"/></hierarchy>';;
- "-s emulator-5554 shell rm -f /data/local/tmp/worldspindle-"*) exit "${RM:-0}";;
- "-s emulator-5554 shell rmdir /data/local/tmp/worldspindle-"*) exit 0;;
+ "-s emulator-5554 shell uiautomator dump /proc/self/fd/1 | cat")
+    if test -n "${NO_TREE:-}"; then echo "ERROR: null root node" >&2; exit 0; fi
+    echo '<hierarchy><node text="Pay"/></hierarchy>UI hierchary dumped to: /proc/self/fd/1';;
  "-s emulator-5554 logcat -d -t 200 --pid=123") echo "test log line";;
  *) exit 11;;
 esac
@@ -137,23 +135,20 @@ fn capture_hashes_and_opt_in_logs() {
         }
         assert_eq!(root.join("logcat.txt").exists(), logs);
         assert_eq!(calls(&dir).contains("logcat"), logs);
-        assert!(calls(&dir).contains("shell rmdir"));
-        assert!(root.join("ui.xml").exists() && root.join("screen.png").exists());
+        assert!(root.join("screen.png").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("ui.xml")).unwrap(),
+            r#"<hierarchy><node text="Pay"/></hierarchy>"#
+        );
     }
 }
 #[test]
-fn cleanup_after_failure_and_only_when_owned() {
-    for key in ["MKDIR", "DUMP", "RM"] {
-        let (dir, mut cmd) = setup();
-        let out = cmd.args(CAPTURE).env(key, "3").output().unwrap();
-        assert_eq!(out.status.code(), Some(2));
-        assert!(!dir.path().join("runs").exists());
-        assert!(calls(&dir).contains("shell mkdir"), "{out:?}");
-        assert_eq!(calls(&dir).contains("shell rmdir"), key != "MKDIR");
-        if key == "RM" {
-            assert!(String::from_utf8_lossy(&out.stderr).contains("failed to remove"))
-        }
-    }
+fn a_read_without_a_tree_saves_no_evidence() {
+    let (dir, mut cmd) = setup();
+    let out = cmd.args(CAPTURE).env("NO_TREE", "1").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(calls(&dir).contains("uiautomator"), "{out:?}");
+    assert!(!dir.path().join("runs").exists());
 }
 #[test]
 fn mirror_fallback_never_claims_interactive_success() {

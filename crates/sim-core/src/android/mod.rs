@@ -19,9 +19,7 @@ use tokio::sync::watch;
 const SMALL: u64 = 64 * 1024;
 const MIB: u64 = 1024 * 1024;
 /// UIAutomator itself waits up to 10 s for the screen to go idle.
-const DUMP_LIMIT: Duration = Duration::from_secs(12);
-/// Copying the tree back takes milliseconds, so more than this is a stall.
-const COPY_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
+const DUMP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 12 });
 
 #[derive(Debug, Error)]
 pub enum AndroidError {
@@ -41,8 +39,6 @@ pub enum AndroidError {
     Cancelled,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("failed to remove emulator scratch directory {0}")]
-    Cleanup(String),
     #[error("mirror duration must be 1 to 600 seconds")]
     Duration,
     #[error("{step}: {source}")]
@@ -227,61 +223,34 @@ impl Android {
         Ok(bytes)
     }
 
+    /// Prints the tree instead of saving it, so a read that is dropped,
+    /// cancelled or timed out leaves no file on the device.
     pub(crate) async fn ui(&self, id: &str) -> Result<Vec<u8>> {
-        // Acquire a unique directory before writing. Never remove paths owned by another run.
-        let dir = format!(
-            "/data/local/tmp/worldspindle-{}-{}",
-            std::process::id(),
-            wall_ns()
-        );
-        let file = format!("{dir}/ui.xml");
-        let adb = &self.tools;
-        // Complete the ownership check before honoring cancellation, so that
-        // successful creation cannot race cancellation and leak a directory.
-        if *adb.cancel.borrow() {
-            return Err(Error::Cancelled);
-        }
-        // Cleanup finishes even when the run was cancelled.
-        let limit = Duration::from_secs(5);
-        let rmdir = ["-s", id, "shell", "rmdir", &dir];
-        let mkdir = ["-s", id, "shell", "mkdir", &dir];
-        if let Err(e) = adb.run(&adb.adb, &mkdir, SMALL, limit, false).await {
-            // A stalled mkdir may still have created the directory.
-            if matches!(e, Error::Timeout(_)) {
-                let _ = adb.run(&adb.adb, &rmdir, SMALL, limit, false).await;
-            }
-            return Err(e.at("create UI directory"));
-        }
-        let result = async {
-            let dump = ["-s", id, "shell", "uiautomator", "dump", &file];
-            adb.run(&adb.adb, &dump, SMALL, DUMP_LIMIT, true)
-                .await
-                .map_err(|e| e.at("UIAutomator"))?;
-            let copy = ["-s", id, "exec-out", "cat", &file];
-            let xml = adb
-                .run(&adb.adb, &copy, 4 * MIB, COPY_LIMIT, true)
-                .await
-                .map_err(|e| e.at("read UI hierarchy"))?;
-            validate_ui(&xml)?;
-            Ok(xml)
-        }
-        .await;
-        // Ctrl+C never suppresses cleanup after lease acquisition.
-        let rm = ["-s", id, "shell", "rm", "-f", &file];
-        let mut failed = Vec::new();
-        for (step, args) in [("rm", &rm[..]), ("rmdir", &rmdir)] {
-            if let Err(e) = adb.run(&adb.adb, args, SMALL, limit, false).await {
-                failed.push(e.at(step).to_string());
-            }
-        }
-        if failed.is_empty() {
-            return result;
-        }
-        // Keep what went wrong first: it is usually why cleanup failed too.
-        if let Err(e) = result {
-            failed.insert(0, e.to_string());
-        }
-        Err(Error::Cleanup(format!("{dir}: {}", failed.join(", "))))
+        // UIAutomator only writes to a path, and cannot reopen the socket that
+        // `adb shell` gives it as stdout. `| cat` makes stdout a pipe.
+        let dump = [
+            "-s",
+            id,
+            "shell",
+            "uiautomator",
+            "dump",
+            "/proc/self/fd/1",
+            "|",
+            "cat",
+        ];
+        let mut xml = self
+            .adb_run(&dump, 4 * MIB, DUMP_LIMIT, true)
+            .await
+            .map_err(|e| e.at("UIAutomator"))?;
+        // A status line follows the tree. No end tag means no complete tree.
+        let end = b"</hierarchy>";
+        let at = xml
+            .windows(end.len())
+            .rposition(|w| w == end)
+            .ok_or(Error::Invalid("XML"))?;
+        xml.truncate(at + end.len());
+        validate_ui(&xml)?;
+        Ok(xml)
     }
 
     pub async fn capture(&self, id: &str, pid: Option<NonZeroU32>, out: &Path) -> Result<Value> {
