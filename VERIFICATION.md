@@ -434,4 +434,6 @@ The owner's private Flutter shop app ran against its local Supabase: sign in wit
 - **End to end, no device:** a test client that repeats an unanswered order leaves two rows in a test shop. The scenario sees the lost reply, then `count_equals: 1` fails and `count_equals: 2` passes. The fault is restored, the port is free again and the evidence holds no header or query.
 - **Negative tests:** other methods and paths, an unreachable backend, a reply cut short, an app that hangs up first, tunnels, a busy port, and worlds with shared, chained or non-loopback targets.
 - **New dependencies:** `hyper`, `hyper-util`, `http-body-util` and seven crates they need, all MIT or MIT/Apache-2.0, with no advisory in OSV on this date. No existing crate changed version.
+- An independent review found no blocking defect. It found that optional `Upgrade: h2c` offers got a 501 and that a chunked GET body was lost; both are fixed and tested. A rare miscounted hang-up is documented as a limit.
+- `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace` in two parts: 220 passed, 0 failed, 6 ignored.
 - **Not covered:** any real app, emulator or simulator through the proxy.

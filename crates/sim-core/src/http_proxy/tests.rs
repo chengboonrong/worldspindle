@@ -288,3 +288,33 @@ async fn an_app_that_hangs_up_first_does_not_use_up_the_drop() {
     .expect("the drop goes back");
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn an_ignorable_upgrade_and_a_chunked_get_body_reach_the_backend() {
+    let (port, seen) = backend(OK).await;
+    let (_p, addr, _rx) = proxy(port);
+    let h2c = "POST /orders HTTP/1.1\r\nHost: app\r\nConnection: Upgrade, HTTP2-Settings, close\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\nContent-Length: 6\r\n\r\norder!";
+    assert!(raw(addr, h2c).await.contains("201"));
+    let sent = lock(&seen)[0].to_lowercase();
+    assert!(!sent.contains("upgrade") && !sent.contains("http2-settings"));
+    // The test backend answers a GET at its headers, so read this one by hand.
+    let shop = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (_p, addr, _rx) = proxy(shop.local_addr().unwrap().port());
+    let mut app = TcpStream::connect(addr).await.unwrap();
+    let get =
+        "GET / HTTP/1.1\r\nHost: app\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    app.write_all(get.as_bytes()).await.unwrap();
+    let (mut stream, _) = shop.accept().await.unwrap();
+    let mut got = String::new();
+    timeout(Duration::from_secs(2), async {
+        let mut buf = [0; 1024];
+        while !got.ends_with("0\r\n\r\n") {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "{got}");
+            got += std::str::from_utf8(&buf[..n]).unwrap();
+        }
+    })
+    .await
+    .expect("the whole body");
+    assert!(got.contains("abc"), "{got}");
+}

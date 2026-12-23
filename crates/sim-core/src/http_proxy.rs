@@ -9,7 +9,7 @@ use http_body_util::{BodyExt, Either, Empty};
 use hyper::{
     Method, Response, StatusCode, Version,
     body::{Bytes, Incoming},
-    header::{self, HeaderMap, HeaderName},
+    header::{self, HeaderMap, HeaderName, HeaderValue},
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -31,12 +31,13 @@ const MAX_CONNECTIONS: usize = 64;
 /// An app's own timeout is usually shorter, so this only bounds a stuck backend.
 const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 /// These describe one connection, not the message, so a proxy must not pass them on.
-const HOP_BY_HOP: [HeaderName; 7] = [
+const HOP_BY_HOP: [HeaderName; 8] = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),
     header::TRANSFER_ENCODING,
     header::TE,
     header::TRAILER,
+    header::UPGRADE,
     header::PROXY_AUTHORIZATION,
     header::PROXY_AUTHENTICATE,
 ];
@@ -204,6 +205,7 @@ fn end_to_end(headers: &mut HeaderMap) {
 
 /// One of the fault's drops, held by a request. It goes back if no reply was lost:
 /// the backend gave no full answer, or the app hung up first and hyper dropped us.
+/// ponytail: hyper misses a hang-up behind unread pipelined bytes; watch the socket if an app pipelines.
 struct Claim<'a> {
     shared: &'a Shared,
     id: String,
@@ -225,7 +227,10 @@ async fn forward(
     upstreams: &Mutex<JoinSet<()>>,
 ) -> std::result::Result<Response<Body>, Withheld> {
     // ponytail: no WebSocket or CONNECT tunnels; add hyper::upgrade when an app needs one.
-    if req.method() == Method::CONNECT || req.headers().contains_key(header::UPGRADE) {
+    // Other upgrades, such as h2c, are offers a server may ignore, so they are only removed.
+    let websocket = (req.headers().get_all(header::UPGRADE).iter())
+        .any(|v| v.as_bytes().to_ascii_lowercase().starts_with(b"websocket"));
+    if req.method() == Method::CONNECT || websocket {
         lock(&shared.link).failed += 1;
         return Ok(status(StatusCode::NOT_IMPLEMENTED));
     }
@@ -244,7 +249,13 @@ async fn forward(
         }
         _ => None,
     };
+    let chunked = req.headers().contains_key(header::TRANSFER_ENCODING);
     end_to_end(req.headers_mut());
+    if chunked {
+        // hyper would take a GET body of unknown length for no body.
+        let value = HeaderValue::from_static("chunked");
+        req.headers_mut().insert(header::TRANSFER_ENCODING, value);
+    }
     // hyper has already told the client to continue.
     req.headers_mut().remove(header::EXPECT);
     *req.version_mut() = Version::HTTP_11;

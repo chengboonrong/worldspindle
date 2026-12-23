@@ -65,5 +65,5 @@ resources:
 - **Always wait for `proxy.response_dropped`.** Injecting the fault does not prove that a request matched. Without this step, a wrong path would let the scenario pass with no fault at all.
 - **Which request.** The method and the exact path, without the query. The fault takes the next `count` matching requests (default 1) that arrive while it is on. A request that gets no complete answer from the backend, or that the app gives up on first, does not count.
 - **What the app sees.** The connection closes with no reply. Some HTTP clients then send the request again by themselves; the backend's rows show it.
-- **Limits.** Plain HTTP/1.1 on `127.0.0.1`, up to 64 connections and 60 s for an answer to begin. If the backend cannot be reached the app gets a 502. WebSocket and `CONNECT` get a 501.
+- **Limits.** Plain HTTP/1.1 on `127.0.0.1`, up to 64 connections and 60 s for an answer to begin. If the backend cannot be reached the app gets a 502. WebSocket and `CONNECT` get a 501. If an app sends more bytes right after the chosen request and then hangs up, the drop may still count as used.
 - **Evidence.** The journal records the method, path and status, never the query, headers or body. The path is stored, so avoid secrets in it.
