@@ -285,11 +285,27 @@ impl Fake {
         }
         Ok(())
     }
-    pub fn type_text(&self, text: &str) -> Result<()> {
+    /// `fake-stall`: the keyboard stalls and typing again puts it right.
+    /// `fake-stuck`: it stalls and leaves the first letter doubled.
+    /// `fake-lossy`: it stalls and typing again deletes the old value too.
+    /// `fake-frozen`: it stalls and typing again does not finish.
+    pub fn type_text(&self, text: &str) -> Result<bool> {
         self.log(format!("type {text}"));
+        if self.kind == "fake-frozen" {
+            return Err(Error::KeyboardStalled);
+        }
+        let doubled = format!("{}{text}", &text[..1]);
+        let text = if self.kind == "fake-stuck" {
+            &doubled
+        } else {
+            text
+        };
         let mut s = self.state.borrow_mut();
         let cursor = s.cursor;
         if let Some(field) = s.focused_text() {
+            if self.kind == "fake-lossy" {
+                field.clear();
+            }
             field.insert_str(byte(field, cursor), text);
             s.cursor += text.chars().count();
             if self.kind == "fake-lag" {
@@ -302,7 +318,10 @@ impl Fake {
                 s.submit = Some(1);
             }
         }
-        Ok(())
+        Ok(matches!(
+            self.kind.as_str(),
+            "fake-stall" | "fake-stuck" | "fake-lossy"
+        ))
     }
     pub fn logs(&self) -> Result<Vec<u8>> {
         if *self.cancel.borrow() {

@@ -352,20 +352,26 @@ impl App {
 
     pub async fn clear_text(&self, n: usize) -> Result<()> {
         // KEYCODE_DEL deletes before the cursor, KEYCODE_FORWARD_DEL after it.
-        for code in ["67", "112"] {
-            let mut left = n;
-            while left > 0 {
-                let k = left.min(100);
-                let mut args = vec!["input", "keyevent"];
-                args.extend(std::iter::repeat_n(code, k));
-                self.shell(&args).await?;
-                left -= k;
-            }
+        self.press("67", n).await?;
+        self.press("112", n).await
+    }
+
+    async fn press(&self, code: &str, n: usize) -> Result<()> {
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(100);
+            let mut args = vec!["input", "keyevent"];
+            args.extend(std::iter::repeat_n(code, k));
+            self.shell(&args).await?;
+            left -= k;
         }
         Ok(())
     }
 
-    pub async fn type_text(&self, text: &str) -> Result<()> {
+    /// Types `text`. True when the keyboard stalled, so the caller must check
+    /// the field: an app that waits 2.5 s for the keyboard handles the key
+    /// itself, and the keyboard then types the same letter again.
+    pub async fn type_text(&self, text: &str) -> Result<bool> {
         // A Flutter field drops keys sent before its first focus has reached
         // the keyboard. Wait up to 5 s for the keyboard, then type anyway.
         // `|| true`: grep exits 1 when the dump has no such line, and that
@@ -391,6 +397,30 @@ impl App {
             }
             sleep(Duration::from_millis(100)).await;
         }
+        let stalls = self.send_text(text).await?;
+        // An Enter may have submitted the field, so only a single line is
+        // typed again.
+        if stalls > 0 && !text.contains('\n') {
+            // ponytail: a stalled Shift or key release doubles nothing but
+            // counts too, so this can also delete text from before. The
+            // caller's check then fails the step.
+            let again = async {
+                self.press("67", text.chars().count() + stalls).await?;
+                self.send_text(text).await
+            };
+            match again.await {
+                Ok(0) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                // A keyboard that is still stalled can type a letter later.
+                Ok(_) | Err(_) => return Err(Error::KeyboardStalled),
+            }
+        }
+        Ok(stalls > 0)
+    }
+
+    /// Sends the keys and returns how many of them the keyboard left waiting.
+    async fn send_text(&self, text: &str) -> Result<usize> {
+        let start = Instant::now();
         // A newline never reaches the shell: it is sent as KEYCODE_ENTER (66)
         // between lines. Each line is quoted for the device shell, which
         // `adb shell` hands its arguments to, and `input text` reads %s as a
@@ -404,7 +434,26 @@ impl App {
                     .await?;
             }
         }
-        Ok(())
+        // `input` waits for the app to finish each key, so faster typing than
+        // one wait had no stall.
+        if start.elapsed() < IME_WAIT {
+            return Ok(0);
+        }
+        let log = self
+            .shell(&[
+                "date",
+                "+%s",
+                ";",
+                "logcat",
+                "-d",
+                "-v",
+                "epoch",
+                "-s",
+                "InputMethodManager:W",
+            ])
+            .await?;
+        // Measured after the read, so a slow read cannot hide a stall.
+        ime_stalls(&log, start.elapsed())
     }
 
     pub async fn screenshot(&self) -> Result<Vec<u8>> {
@@ -822,6 +871,26 @@ pub(super) fn launcher(out: &str, package: &str) -> Result<String> {
         ));
     }
     Ok(line.into())
+}
+
+/// Android's INPUT_METHOD_NOT_RESPONDING_TIMEOUT.
+const IME_WAIT: Duration = Duration::from_millis(2500);
+
+/// Counts the keys an app stopped waiting for within `took` of the first line,
+/// which is the device's own time. The rest is `logcat -v epoch` output.
+pub(super) fn ime_stalls(log: &str, took: Duration) -> Result<usize> {
+    let mut lines = log.lines();
+    let now: f64 = (lines.next())
+        .and_then(|l| l.trim().parse().ok())
+        .ok_or(Error::Invalid("device time"))?;
+    let since = now - took.as_secs_f64();
+    let stalled = |l: &&str| {
+        l.contains("Timeout waiting for IME")
+            && (l.split_whitespace().next())
+                .and_then(|t| t.parse::<f64>().ok())
+                .is_some_and(|t| t >= since)
+    };
+    Ok(lines.filter(stalled).count())
 }
 
 /// Whether `dumpsys input_method` says the soft keyboard is shown.

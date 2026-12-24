@@ -43,6 +43,8 @@ pub(crate) enum DeviceError {
     Covered,
     #[error("the tap changed nothing on screen")]
     Unchanged,
+    #[error("the keyboard stalled while typing, so the typed text may be wrong")]
+    KeyboardStalled,
     #[error("cancelled")]
     Cancelled,
     /// A boot failed and so did the cleanup of what it had created.
@@ -291,11 +293,12 @@ impl Device {
         }
     }
     /// Types into the focused element. The loader limits `text` to a
-    /// shell-safe alphabet.
-    pub async fn type_text(&self, text: &str) -> Result<()> {
+    /// shell-safe alphabet. True when Android's keyboard stalled and the
+    /// caller must check that the field holds `text`.
+    pub async fn type_text(&self, text: &str) -> Result<bool> {
         match self {
             Self::Android(d) => d.type_text(text).await,
-            Self::Ios(d) => d.type_text(text).await,
+            Self::Ios(d) => d.type_text(text).await.map(|()| false),
             #[cfg(test)]
             Self::Fake(d) => d.type_text(text),
         }
