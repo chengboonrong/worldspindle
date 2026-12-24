@@ -462,3 +462,23 @@ M1 Max, 64 GB, macOS 27.3, Xcode 27.3, iOS 27.0 (24A434), iPhone 18 Pro, Greeter
 - A second independent review found three low-severity defects, all fixed with tests that fail on the old code: trailers were lost, `gzip, chunked` reached the backend as plain `chunked`, and a client that half-closed lost its reply without being counted. Half-closing clients are now documented as a limit.
 - `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace` in two parts: 220 passed, 0 failed, 6 ignored. After the review fixes and merging the slim iOS change: `cargo fmt`, `clippy` and `cargo deny` clean, `cargo test --workspace --locked` 231 passed, 0 failed, 6 ignored.
 - **Not covered:** any real app, emulator or simulator through the proxy.
+
+## MVP · Smaller Android devices and doubled letters · 24 December 2026
+
+M1 Max, 64 GB, macOS 27.3, Simee 0.5.1, API 36, Google Play image, Greeter. Memory is the emulator process's physical footprint without its untagged part, which counts some guest pages twice; Activity Monitor shows the figure in brackets.
+
+| Golden | Peak memory | Live Android tests | `type_text`, median |
+| --- | --- | --- | --- |
+| 2,048 MB, as before | 2,373 MB (4,207) | 0 of 1: a doubled letter, see below | 13 s |
+| 1,536 MB, Play services updated first | 1,887 MB (3,232) | **3 of 3** | 12.5 s |
+| 1,024 MB | 1,356 MB (about 2,250) | 0 of 3: timeouts, most of them while typing | 24 s |
+| 1,024 MB, 58 packages off | 1,339 MB (2,235) | 0 of 1: a tap timed out with "Gboard keeps stopping" on screen | 16 s |
+
+- **1,536 MB: PASS.** Each run is the Greeter end-to-end test and the orders test, 10 scenarios on fresh clones: 382 s, 385 s and 385 s, load 5 to 6. No step timed out, and no clone updated Play services. These runs are on the final code. The other rows ran before the typing fix, at load 8 to 34.
+- **1,024 MB is too small for this image.** A screen read takes 3.2 s instead of 2.2 s, and Android restarted the keyboard as the app opened in five of five runs.
+- **The guide's steps, followed on a new AVD:** Play services had updated 55 s after boot, then the same live tests **passed** in one more run (398 s, peak 1,877 MB).
+- **Doubled letter.** At 2,048 MB `Ada` was typed as `AAda` and the step passed. Freezing the keyboard for 4 or 7 seconds while typing `ada` gave `aada` five times out of five, and none in five with no freeze or 1 second. The greet scenario alone then passed six times out of six at 2,048 MB, so it is occasional. Without a freeze, on a device kept busy, it happened in 2 of 15 tries. Android logged its keyboard timeout in exactly those two.
+- **With the fix, live.** `main` and this change ran the same scenario with the keyboard frozen for 7 seconds. In the round where the letter doubled, `main` timed out on `AAda`, and this change typed again and passed. In four more rounds with the log recorded live, `keyboard_stalled` matched Android's log each time: one stall, repaired, and three rounds without a timeout.
+- An independent review found five defects in the first version of the fix, three of which could still pass wrong text. All are fixed, and a second check confirmed it.
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 239 passed, 0 failed, 6 ignored.
+- **Not covered:** apps other than Greeter, API 35, and a second device at the same time. After a stall, a step can be an error although the text is right: when an empty field's placeholder can't be told from a value (a native field with both a content description and a hint, or a Flutter field with a label and a hint text), or on a very slow device where the first stall is still in the log when the second typing is checked. A stalled Back press isn't handled.

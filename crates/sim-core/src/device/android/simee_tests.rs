@@ -93,8 +93,24 @@ case "$tool $*" in
     case "$mode" in install|install_leak) fail "install failed";; esac;;
   "adb -s emulator-5554 shell cmd package resolve-activity "*) echo test.app/.Main;;
   "adb -s emulator-5554 shell getprop ro.build.version.sdk") echo 36;;
-  "adb -s emulator-5554 shell input keyevent "*) ;;
-  "adb -s emulator-5554 shell input text "*) ;;
+  "adb -s emulator-5554 shell input keyevent "*)
+    if [ "$mode" = dead ]; then fail "timed out"; fi;;
+  "adb -s emulator-5554 shell input text "*)
+    # The first text is slow. Except in `slow`, the keyboard timed out then.
+    # In `frozen` it times out for every text.
+    case "$mode" in
+      stall|late|dead|frozen|slow)
+        if [ "$mode" = frozen ] || [ ! -f typed ]; then
+          /bin/sleep 2.5; /bin/date +%s > typed; /bin/sleep 0.1
+        fi;;
+    esac;;
+  "adb -s emulator-5554 shell date +%s ; logcat -d -v epoch -s InputMethodManager:W")
+    if [ "$mode" = late ]; then /bin/sleep 4; fi
+    now=$(/bin/date +%s)
+    read -r at < typed
+    ime="1958 1958 W InputMethodManager: Timeout waiting for IME to handle input event after 2500 ms: a/.B"
+    printf '%s\n--------- beginning of main\n  100.000 %s\n' "$now" "$ime"
+    if [ "$mode" != slow ]; then printf '  %s.000 %s\n' "$at" "$ime"; fi;;
   "adb -s emulator-5554 shell dumpsys input_method "*) echo "mInputShown=true";;
   *) fail "unexpected command";;
 esac
@@ -253,6 +269,61 @@ async fn type_text_sends_newlines_as_enter_and_never_to_the_shell() {
         ]
     );
     app.shutdown().await.unwrap();
+}
+
+/// Types `text` and returns whether the keyboard stalled, with the input calls.
+async fn typed(mode: &str, text: &str) -> (Result<bool>, Vec<String>) {
+    let f = Fixture::new(mode);
+    let app = f.boot(2000).await.unwrap();
+    let stalled = app.type_text(text).await;
+    let calls = (f.calls().iter())
+        .filter_map(|c| c.strip_prefix("adb -s emulator-5554 shell input "))
+        .map(str::to_owned)
+        .collect();
+    app.shutdown().await.unwrap();
+    (stalled, calls)
+}
+
+#[tokio::test]
+async fn type_text_types_again_after_a_keyboard_stall() {
+    // `late`: reading the log takes longer than the typing did.
+    for mode in ["stall", "late"] {
+        let (stalled, calls) = typed(mode, "Ada").await;
+        assert!(stalled.unwrap(), "{mode}");
+        // Three letters and the one the keyboard typed late.
+        assert_eq!(calls, ["text 'Ada'", "keyevent 67 67 67 67", "text 'Ada'"]);
+    }
+}
+
+#[tokio::test]
+async fn a_keyboard_that_stays_stalled_is_an_error() {
+    // `dead`: deleting fails. `frozen`: typing again stalls too.
+    for (mode, inputs) in [("dead", 2), ("frozen", 3)] {
+        let (stalled, calls) = typed(mode, "Ada").await;
+        assert!(matches!(stalled, Err(Error::KeyboardStalled)), "{mode}");
+        assert_eq!(calls.len(), inputs, "{calls:?}");
+    }
+}
+
+#[tokio::test]
+async fn type_text_never_presses_enter_twice_after_a_stall() {
+    let (stalled, calls) = typed("stall", "a\nb").await;
+    assert!(stalled.unwrap(), "the caller must still check the field");
+    assert_eq!(calls, ["text 'a'", "keyevent 66", "text 'b'"]);
+}
+
+#[tokio::test]
+async fn slow_typing_without_a_keyboard_timeout_is_not_a_stall() {
+    let (stalled, calls) = typed("slow", "Ada").await;
+    assert!(!stalled.unwrap(), "the only logged timeout is from before");
+    assert_eq!(calls, ["text 'Ada'"]);
+}
+
+#[test]
+fn ime_stalls_needs_the_device_time() {
+    let took = Duration::from_secs(3);
+    assert!(ime_stalls("", took).is_err());
+    assert!(ime_stalls("date: not found\n", took).is_err());
 }
 
 #[tokio::test]

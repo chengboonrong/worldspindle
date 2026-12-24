@@ -1196,6 +1196,7 @@ impl Ctx<'_> {
         }
         (self.run.borrow_mut().journal).append(cause, "action.accepted", &a.actor.0, accepted)?;
         let mut retapped = false;
+        let mut keyboard_stalled = false;
         let done = async {
             match (a.operation, &a.selector, a.direction) {
                 (Operation::LaunchApp, _, _) => {
@@ -1236,9 +1237,17 @@ impl Ctx<'_> {
                         }
                     }
                     if let Some(text) = &a.text {
-                        device.type_text(text).await?;
+                        let done = device.type_text(text).await;
+                        keyboard_stalled =
+                            matches!(done, Ok(true) | Err(DeviceError::KeyboardStalled));
+                        done?;
                         // Typing lands after the tool returns; finish once it shows.
-                        typed(&device, s).await?;
+                        let field = typed(&device, s).await?;
+                        if keyboard_stalled
+                            && !field.is_some_and(|f| holds(&f, target.text.as_deref(), text))
+                        {
+                            return Err(DeviceError::KeyboardStalled);
+                        }
                     }
                     Ok(())
                 }
@@ -1275,6 +1284,9 @@ impl Ctx<'_> {
             json!({"operation":a.operation,"outcome":result,"expected":a.expect_outcome});
         if retapped {
             completed["retapped"] = json!(true);
+        }
+        if keyboard_stalled {
+            completed["keyboard_stalled"] = json!(true);
         }
         (self.run.borrow_mut().journal).append(cause, "action.completed", &a.actor.0, completed)?;
         Ok(match result {
@@ -1490,12 +1502,13 @@ async fn settled_text(
 /// `settled_text` after typing, when the field may be gone for good: a
 /// one-time-code page submits itself on the last digit. Without a match it
 /// settles on every text field left, since typing can also change the text the
-/// selector matched.
-async fn typed(device: &Device, selector: &Selector) -> crate::device::Result<()> {
+/// selector matched. Returns the match, if there still is one.
+async fn typed(device: &Device, selector: &Selector) -> crate::device::Result<Option<Element>> {
     let mut last = None;
     loop {
         let elements = device.elements().await?;
-        let now = match unique(&elements, selector, true)? {
+        let field = unique(&elements, selector, true)?;
+        let now = match field {
             Some(e) => (true, vec![e.text.clone()]),
             None => {
                 let fields = elements.iter().filter(|e| e.editable);
@@ -1503,11 +1516,24 @@ async fn typed(device: &Device, selector: &Selector) -> crate::device::Result<()
             }
         };
         if last.as_ref() == Some(&now) {
-            return Ok(());
+            return Ok(field.cloned());
         }
         last = Some(now);
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Whether `field` shows `text` after the text it held before. That was only a
+/// placeholder if it is the field's label now. A password field shows one dot
+/// for each character.
+fn holds(field: &Element, before: Option<&str>, text: &str) -> bool {
+    let before = before.filter(|b| field.label.as_deref() != Some(b));
+    (field.text.as_deref())
+        .and_then(|shown| shown.strip_prefix(before.unwrap_or_default()))
+        .is_some_and(|shown| {
+            shown == text
+                || shown.chars().all(|c| c == '•') && shown.chars().count() == text.chars().count()
+        })
 }
 
 /// Deletes what the field shows until a pass changes nothing, which an empty

@@ -1303,6 +1303,85 @@ async fn typing_ends_when_the_app_submits_and_leaves() {
 }
 
 #[tokio::test]
+async fn a_keyboard_stall_passes_only_when_the_field_shows_the_text() {
+    let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: name, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada, timeout_ms: 3000}}
+  - {id: shown, assert: {source: "ui:phone", query: elements, filter: {id: name}, field: text, operator: equals, expected: Ada}}
+"#;
+    for (kind, status) in [
+        ("fake", Status::Pass),
+        ("fake-stall", Status::Pass),
+        ("fake-stuck", Status::Error),
+        ("fake-frozen", Status::Error),
+    ] {
+        let (_dir, p) = app_world(kind, steps);
+        let (_tmp, _tx, r) = setup(&p);
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.status, status, "{kind}: {:?}", rep.errors);
+        let stalled = (rep.errors.iter()).any(|e| e.contains("the keyboard stalled"));
+        assert_eq!(stalled, status == Status::Error, "{:?}", rep.errors);
+        let completed = events(&rep)
+            .into_iter()
+            .find(|e| e["type"] == "action.completed" && e["causation_id"] == "name")
+            .unwrap();
+        assert_eq!(
+            completed["payload"].get("keyboard_stalled").is_some(),
+            kind != "fake"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_keyboard_stall_fails_when_the_old_value_or_the_field_is_lost() {
+    // The field shows just `x` after `Ada`. The text selector finds it no more.
+    for selector in ["id: name", "text: Ada"] {
+        let steps = r#"
+  - {id: launch, action: {actor: phone, operation: launch_app}}
+  - {id: name, action: {actor: phone, operation: type_text, selector: {id: name}, text: Ada, timeout_ms: 3000}}
+  - {id: more, action: {actor: phone, operation: type_text, selector: {SELECTOR}, text: x, timeout_ms: 3000}}
+"#
+        .replace("SELECTOR", selector);
+        let (_dir, p) = app_world("fake-lossy", &steps);
+        let (_tmp, _tx, r) = setup(&p);
+        let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+        assert_eq!(rep.steps[1]["status"], "PASS", "{:?}", rep.errors);
+        assert_eq!(rep.steps[2]["status"], "ERROR", "{selector}");
+        assert!(rep.errors[0].contains("the keyboard stalled"));
+    }
+}
+
+#[test]
+fn holds_accepts_only_the_text_after_what_the_field_held_before() {
+    let holds = |shown: &str, before| {
+        let field = Element {
+            id: None,
+            text: Some(shown.to_owned()),
+            label: Some("Name".into()),
+            editable: true,
+            enabled: true,
+            frame: Frame {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+        };
+        holds(&field, before, "Ada")
+    };
+    assert!(holds("Ada", None));
+    assert!(holds("Ada", Some("Name")), "that was the placeholder");
+    assert!(holds("Bo Ada", Some("Bo ")));
+    assert!(holds("•••", None));
+    assert!(holds("•••••", Some("••")));
+    assert!(!holds("Ada", Some("B")), "typing again deleted the B");
+    assert!(!holds("AAda", None));
+    assert!(!holds("Bo AAda", Some("Bo ")));
+    assert!(!holds("••••", None));
+    assert!(!holds("", None));
+}
+
+#[tokio::test]
 async fn press_back_reaches_the_app() {
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}
