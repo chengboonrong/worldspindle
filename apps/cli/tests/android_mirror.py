@@ -193,7 +193,7 @@ def wait_frame(proc, device, work, package, previous=None):
             stalled += 1
             print(f"Not ready: {error}")
     raise RuntimeError(f"No matching frame for {package}, window={seen}, focus={focused}, "
-                       f"{stalled} device reads timed out")
+                       f"{stalled} device reads timed out or were cut off at the deadline")
 
 
 def verify(serial, adb, cli, work):
