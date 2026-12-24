@@ -350,12 +350,14 @@ async fn transfer_codings_and_trailers_reach_the_backend() {
 
 #[tokio::test]
 async fn an_app_that_half_closes_is_counted_as_failed() {
-    let (port, _seen) = backend(OK).await;
-    let (p, addr, _rx) = proxy(port);
+    // Accepts and never answers, so the request is surely on its way first.
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (p, addr, _rx) = proxy(silent.local_addr().unwrap().port());
     let mut app = TcpStream::connect(addr).await.unwrap();
     app.write_all(b"GET /orders HTTP/1.1\r\nHost: app\r\n\r\n")
         .await
         .unwrap();
+    let _backend = silent.accept().await.unwrap();
     app.shutdown().await.unwrap();
     let mut reply = String::new();
     let _ = timeout(Duration::from_secs(2), app.read_to_string(&mut reply)).await;
