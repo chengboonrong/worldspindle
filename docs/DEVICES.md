@@ -58,9 +58,14 @@ The SDK runner is the default. To use [Simee](https://github.com/auto-mobile-oss
 ```sh
 brew install kaeawc/tap/simee
 simee create ws_simee_golden --system-image "system-images;android-36.1;google_apis_playstore;arm64-v8a"
+sed -i '' 's/^hw.ramSize=.*/hw.ramSize=1536/' ~/.android/avd/ws_simee_golden.avd/config.ini
 simee boot ws_simee_golden
+adb shell pm path com.google.android.gms   # repeat until it prints package:/data/app/...
 simee shutdown ws_simee_golden
 ```
+
+- **Memory.** Simee gives a new AVD 2,048 MB. 1,536 MB saves about 0.5 GB of the Mac's memory for each device and runs the Greeter tests just as fast. Don't go to 1,024 MB with a Google Play image: Android then keeps stopping the keyboard, and `type_text` takes 23 to 25 seconds. Edit the size before the first boot, or shut the AVD down first.
+- **Play services.** On its first boot with internet access, a Google Play image updates Google Play services. Wait for that before you shut the golden down. Otherwise every clone repeats the update, often in the middle of a test, where it can restart the keyboard. The path starts with `/data/app` once the update is in; it took about a minute here. Skip this step for an image without Google Play. If other devices are connected, add `-s <serial>` to `adb`.
 
 Set `runner: simee` and `avd: ws_simee_golden` in the Android actor's `config`. See the [Greeter world](../examples/greeter/world-android-simee.yaml).
 
@@ -128,6 +133,8 @@ List device types with `xcrun simctl list devicetypes` and runtimes with `xcrun 
 Each run directory keeps `<actor>-screen.png`, `<actor>-ui.json` and `<actor>-device.log` from just before teardown. On Android the log is `logcat` for the whole device, cleared once boot completes, at most the last 6,000 lines of each buffer (main, system and crash). On iOS it is `log show` for the app's own process (its `CFBundleExecutable`) since the simulator booted, info and debug levels included. A log that cannot be read, or that exceeds 8 MiB, makes the run an error; the screen and UI files are still kept. `run.lock.json` records the app's SHA-256 and the device runtime. The cleanup record says whether the emulator exited on request, or that the simulator and its companion are gone.
 
 On Android a screen read that times out or returns no tree is repeated, up to three reads in all. A step's `timeout_ms` still bounds it; the final read for the evidence has no step, so on a stalled emulator it can take about 40 seconds. The cleanup record lists the reason for each repeat in `screen_read_retries`, so check it when a run was slow. Taps and typing are never repeated this way.
+
+If the Android keyboard takes more than 2.5 seconds to answer a key, the app handles the key itself, and the keyboard can then type the same letter again (`AAda` for `Ada`). When Android logs that, `type_text` deletes the text, types it once more and checks the field, so an app that reacts to each letter sees it twice. Text with a line break is never typed again, because Enter may already have submitted it. The step's `action.completed` event then has `keyboard_stalled: true`. The step is an error if the keyboard stalls again, or if the field doesn't show the text after what it held before; that includes a field that is gone, that reformats what you type, or that drops the line break.
 
 ## Live tests
 
