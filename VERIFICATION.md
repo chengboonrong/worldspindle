@@ -482,3 +482,12 @@ M1 Max, 64 GB, macOS 27.3, Simee 0.5.1, API 36, Google Play image, Greeter. Memo
 - An independent review found five defects in the first version of the fix, three of which could still pass wrong text. All are fixed, and a second check confirmed it.
 - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 239 passed, 0 failed, 6 ignored.
 - **Not covered:** apps other than Greeter, API 35, and a second device at the same time. After a stall, a step can be an error although the text is right: when an empty field's placeholder can't be told from a value (a native field with both a content description and a hint, or a Flutter field with a label and a hint text), or on a very slow device where the first stall is still in the log when the second typing is checked. A stalled Back press isn't handled.
+
+## Hosted mirror check · Stalled device reads are retried · 24 December 2026
+
+- **The failure.** Three hosted `Android 35 / pixel_tablet` jobs (runs 50634073882, 50754799345 and 51556630367, each on attempt 1) ended the same way: the mirror matched Settings, the check clicked Home, and one `adb exec-out screencap -p` passed its 12-second limit. That ended the check, although its wait had up to 35 seconds.
+- **The change.** In `apps/cli/tests/android_mirror.py`, a screenshot or window-focus read that times out inside that wait now means "not ready yet". The wait is still 35 seconds, and reads are cut short near its end. The error counts the reads that got no answer. Other errors still fail at once.
+- **Offline: PASS.** `python3 apps/cli/tests/android_mirror.py`: 5 passed, on macOS and in both hosted jobs. Four deliberate breaks (no retry, retrying every error, no cut-off at the deadline, skipping the frame comparison) each made the tests fail.
+- **Hosted: PASS, but no stall occurred.** The tablet job passed six times out of six and the phone job once (run 51562184408), all with 0 stalled reads. So recovery from a stall is shown only by the offline tests. After Home, the tablet took 7 to 21 seconds to match and the phone 7. After those runs, only the wording of the deadline error changed.
+- **Not proven:** why Android stalls there. The job logs hold no device log for that moment.
+- An independent review found no blocking defects. It noted that a slow read cut off by the deadline was reported as timed out, so the message now says both.
