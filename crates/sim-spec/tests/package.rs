@@ -405,6 +405,24 @@ fn android_runner_defaults_to_sdk_and_only_serializes_overrides() {
 }
 
 #[test]
+fn ios_services_default_to_full_and_only_serialize_slim() {
+    use sim_spec::{Actor, ActorId, IosServices};
+    for (field, expected) in [
+        ("", IosServices::Full),
+        ("services: full, ", IosServices::Full),
+        ("services: slim, ", IosServices::Slim),
+    ] {
+        let world = APP_WORLD.replace("device_type:", &format!("{field}device_type:"));
+        let p = app_package(&world, APP_CASE).unwrap();
+        let Actor::IosApp(app) = &p.world.actors[&ActorId("iphone".into())] else {
+            panic!()
+        };
+        assert_eq!(app.services, expected);
+        let slim = (expected == IosServices::Slim).then(|| json!("slim"));
+        assert_eq!(json!(app).get("services"), slim.as_ref());
+    }
+}
+#[test]
 fn app_actors_hash_their_builds() {
     let p = app_package(APP_WORLD, APP_CASE).unwrap();
     assert_eq!(p.hashes["apps/app.apk"], sim_spec::sha256(b"apk"));
@@ -443,6 +461,8 @@ fn invalid_app_worlds() {
         ("bundle_id: dev.app", "bundle_id: dev/app"),
         ("bundle_id: dev.app", "bundle_id: -dev.app"),
         ("package: dev.app}", "package: -dev.app}"),
+        ("device_type:", "services: none, device_type:"),
+        ("avd:", "services: slim, avd:"),
         (
             "device_type: com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro",
             "device_type: 'iPhone 18 Pro'",

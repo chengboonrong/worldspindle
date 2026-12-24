@@ -428,6 +428,30 @@ The owner's private Flutter shop app ran against its local Supabase: sign in wit
 - `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 207 passed, 0 failed, 6 ignored. An independent review found no code defects and three outdated lines in `docs/ANDROID.md`, now fixed.
 - **Not covered at the time of writing:** API 35, which the CI emulator jobs run, and the private shop app on this change.
 
+## MVP · Slim iOS simulators · 23 December 2026
+
+M1 Max, 64 GB, macOS 27.3, Xcode 27.3, iOS 27.0 (24A434), iPhone 18 Pro, Greeter. Other agents were building and booting devices on the same Mac, so the times below are not a speed comparison.
+
+- **Greeter iOS end-to-end test, `services: slim`: PASS**, three runs of nine scenarios each, every one on a fresh simulator (833 s, 502 s and 507 s; 1-minute load at start 257, 138 and 80). They cover install, launch, taps, typing, scrolling, clearing, the keyboard, preset permissions, both answers to the permission dialog, app restarts, screenshots and app logs. All 27 reports record `services_off: 102`. The first run, and the first orders run below, came before a small cleanup of the code that writes the file.
+- **Orders reach the backend, `services: slim`: PASS** twice (193 s and 129 s, load 115 and 201 at start).
+- **Greeter iOS end-to-end test, `services: full`: PASS** (940 s, load 80 at start, 552 at end), one run.
+- **Two simulators in one run, slim and full: PASS**, two runs each. Both apps were driven in parallel and each showed its own greeting.
+- **Memory** is the physical footprint from `top`, summed over the simulator's `launchd_sim` process tree and its idb companion, read about 35 s and 55 s after the greeting appeared. Host helpers are the CoreSimulator processes shared by all simulators; they used 57 to 70 MB with none running.
+
+| Run | Slim | Slim host helpers | Full | Full host helpers |
+| --- | --- | --- | --- | --- |
+| One simulator, run 1 | 836, 840 MB | 233, 233 MB | 2,424, 2,537 MB | 371, 371 MB |
+| One simulator, run 2 | 835, 833 MB | 235, 233 MB | 2,368, 2,395 MB | 373, 371 MB |
+| Two simulators, run 1 | 1,575, 1,626 MB | 402, 403 MB | 5,227, 4,274 MB | 1,015, 696 MB |
+| Two simulators, run 2 | 1,576, 1,621 MB | 401, 401 MB | 4,320, 4,550 MB | 715, 695 MB |
+
+- **What else works in slim mode.** A throwaway probe app, not in this repository, was driven by hand in one slim and one full simulator, with the same result in both. Keychain, pasteboard, HTTPS through a test root certificate, a web view, web sign-in, a location update, contacts, calendar, a local notification, `simctl push`, the photo picker and the share sheet all worked.
+- `simctl boot --disabledJob` had no effect on iOS 27.0, so the list goes into `disabled.plist`. Each of the 102 services was seen running in a full simulator's launchd log.
+- `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked`: 216 passed, 0 failed, 6 ignored.
+- **Independent checks.** A second agent repeated the memory measurement on fresh simulators: one slim simulator 687 to 850 MB in two runs, one full 2,217 to 2,918 MB in two runs (2.2 to 2.4 GB once settled), two slim at once 1,386 to 1,426 MB in one run. A code review found a fixed 30 s limit on the first command in a new simulator, a missing cancellation test and an omission in this entry. All are fixed. On the fixed code, in slim mode, the end-to-end test (538 s, load 44 at start) and the orders test (113 s, load 14 at start) passed once each.
+- **Not settled:** in the quietest of those runs the whole Mac's memory use rose by 2.0 to 2.3 GB for one slim simulator, while its processes and helpers added up to about 1.0 GB. Other work on the Mac may explain it. Measure again on an idle Mac before promising how many simulators fit.
+- **Not covered:** other iOS runtimes, iPads, 8 and 16 GB Macs, Flutter or React Native apps, remote push, background tasks and universal links.
+
 ## MVP · A proxy that loses one chosen reply · 23 December 2026
 
 - **Change:** `http-fault-proxy` passes an app's HTTP traffic to its local backend and can lose the reply to the next request with a given method and path ([ADR 0012](docs/adr/0012-lose-a-chosen-reply.md)).
@@ -435,5 +459,6 @@ The owner's private Flutter shop app ran against its local Supabase: sign in wit
 - **Negative tests:** other methods and paths, an unreachable backend, a reply cut short, an app that hangs up first, tunnels, a busy port, and worlds with shared, chained or non-loopback targets.
 - **New dependencies:** `hyper`, `hyper-util`, `http-body-util` and seven crates they need, all MIT or MIT/Apache-2.0, with no advisory in OSV on this date. No existing crate changed version.
 - An independent review found no blocking defect. It found that optional `Upgrade: h2c` offers got a 501 and that a chunked GET body was lost; both are fixed and tested. A rare miscounted hang-up is documented as a limit.
-- `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace` in two parts: 220 passed, 0 failed, 6 ignored.
+- A second independent review found three low-severity defects, all fixed with tests that fail on the old code: trailers were lost, `gzip, chunked` reached the backend as plain `chunked`, and a client that half-closed lost its reply without being counted. Half-closing clients are now documented as a limit.
+- `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace` in two parts: 220 passed, 0 failed, 6 ignored. After the review fixes and merging the slim iOS change: `cargo fmt`, `clippy` and `cargo deny` clean, `cargo test --workspace --locked` 231 passed, 0 failed, 6 ignored.
 - **Not covered:** any real app, emulator or simulator through the proxy.
