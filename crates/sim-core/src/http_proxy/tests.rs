@@ -318,3 +318,54 @@ async fn an_ignorable_upgrade_and_a_chunked_get_body_reach_the_backend() {
     .expect("the whole body");
     assert!(got.contains("abc"), "{got}");
 }
+
+/// Reads one chunked request on the backend side, up to its trailer section.
+async fn read_chunked(shop: &TcpListener, end: &str) -> String {
+    let (mut stream, _) = shop.accept().await.unwrap();
+    let mut got = String::new();
+    timeout(Duration::from_secs(2), async {
+        let mut buf = [0; 1024];
+        while !got.ends_with(end) {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "{got}");
+            got += std::str::from_utf8(&buf[..n]).unwrap();
+        }
+    })
+    .await
+    .expect("the whole body");
+    got.to_lowercase()
+}
+
+#[tokio::test]
+async fn transfer_codings_and_trailers_reach_the_backend() {
+    let shop = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (_p, addr, _rx) = proxy(shop.local_addr().unwrap().port());
+    let mut app = TcpStream::connect(addr).await.unwrap();
+    let post = "POST /orders HTTP/1.1\r\nHost: app\r\nTransfer-Encoding: gzip, chunked\r\nTrailer: X-Sum\r\n\r\n3\r\nabc\r\n0\r\nX-Sum: 9\r\n\r\n";
+    app.write_all(post.as_bytes()).await.unwrap();
+    let got = read_chunked(&shop, "x-sum: 9\r\n\r\n").await;
+    assert!(got.contains("transfer-encoding: gzip, chunked"), "{got}");
+    assert!(got.contains("trailer: x-sum"), "{got}");
+}
+
+#[tokio::test]
+async fn an_app_that_half_closes_is_counted_as_failed() {
+    let (port, _seen) = backend(OK).await;
+    let (p, addr, _rx) = proxy(port);
+    let mut app = TcpStream::connect(addr).await.unwrap();
+    app.write_all(b"GET /orders HTTP/1.1\r\nHost: app\r\n\r\n")
+        .await
+        .unwrap();
+    app.shutdown().await.unwrap();
+    let mut reply = String::new();
+    let _ = timeout(Duration::from_secs(2), app.read_to_string(&mut reply)).await;
+    // A known limit: no reply goes out, but the loss is not silent.
+    timeout(Duration::from_secs(2), async {
+        while view(&p) == (0, 0, 0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("counted");
+    assert_eq!(view(&p), (0, 0, 1), "{reply}");
+}

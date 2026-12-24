@@ -9,7 +9,7 @@ use http_body_util::{BodyExt, Either, Empty};
 use hyper::{
     Method, Response, StatusCode, Version,
     body::{Bytes, Incoming},
-    header::{self, HeaderMap, HeaderName, HeaderValue},
+    header::{self, HeaderMap, HeaderName},
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -31,12 +31,12 @@ const MAX_CONNECTIONS: usize = 64;
 /// An app's own timeout is usually shorter, so this only bounds a stuck backend.
 const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 /// These describe one connection, not the message, so a proxy must not pass them on.
-const HOP_BY_HOP: [HeaderName; 8] = [
+/// `Transfer-Encoding` stays: hyper redoes the chunked framing, and any other coding
+/// is still applied to the body it hands on. `Trailer` stays so trailer fields pass.
+const HOP_BY_HOP: [HeaderName; 6] = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),
-    header::TRANSFER_ENCODING,
     header::TE,
-    header::TRAILER,
     header::UPGRADE,
     header::PROXY_AUTHORIZATION,
     header::PROXY_AUTHENTICATE,
@@ -170,7 +170,12 @@ async fn serve(listener: TcpListener, shared: Arc<Shared>) -> io::Result<()> {
             let upstreams = Arc::new(Mutex::new(JoinSet::new()));
             let service = service_fn(move |req| {
                 let (shared, upstreams) = (shared.clone(), upstreams.clone());
-                async move { forward(req, &shared, &upstreams).await }
+                async move {
+                    let mut unfinished = Unfinished(Some(&shared));
+                    let reply = forward(req, &shared, &upstreams).await;
+                    unfinished.0 = None;
+                    reply
+                }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -198,8 +203,22 @@ fn end_to_end(headers: &mut HeaderMap) {
         .flat_map(|v| v.split(','))
         .filter_map(|name| name.trim().parse().ok())
         .collect();
+    // Kept even when named: without it hyper would take a GET body for no body.
     for name in HOP_BY_HOP.iter().chain(&named) {
-        headers.remove(name);
+        if name != header::TRANSFER_ENCODING {
+            headers.remove(name);
+        }
+    }
+}
+
+/// A request hyper gave up on because the app hung up, or half-closed, before its
+/// reply: no reply went out, so it counts as failed.
+struct Unfinished<'a>(Option<&'a Shared>);
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0 {
+            lock(&shared.link).failed += 1;
+        }
     }
 }
 
@@ -249,13 +268,7 @@ async fn forward(
         }
         _ => None,
     };
-    let chunked = req.headers().contains_key(header::TRANSFER_ENCODING);
     end_to_end(req.headers_mut());
-    if chunked {
-        // hyper would take a GET body of unknown length for no body.
-        let value = HeaderValue::from_static("chunked");
-        req.headers_mut().insert(header::TRANSFER_ENCODING, value);
-    }
     // hyper has already told the client to continue.
     req.headers_mut().remove(header::EXPECT);
     *req.version_mut() = Version::HTTP_11;
