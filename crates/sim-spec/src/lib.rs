@@ -151,6 +151,11 @@ pub enum Resource {
     TcpFaultProxy {
         upstream: ResourceId,
     },
+    /// Passes HTTP to a backend already running on this host and can lose a reply (ADR 0012).
+    HttpFaultProxy {
+        listen: u16,
+        upstream_port: u16,
+    },
     /// A backend already running on this host, read but never written (ADR 0011).
     HttpJson(HttpJson),
 }
@@ -441,11 +446,24 @@ pub struct Fault {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Params {
+    #[serde(default = "one")]
     pub count: u32,
+    /// `http-fault-proxy` only: which request loses its reply.
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+fn one() -> u32 {
+    1
 }
 impl Default for Params {
     fn default() -> Self {
-        Self { count: 1 }
+        Self {
+            count: 1,
+            method: None,
+            path: None,
+        }
     }
 }
 #[derive(Debug, Deserialize)]

@@ -451,3 +451,14 @@ M1 Max, 64 GB, macOS 27.3, Xcode 27.3, iOS 27.0 (24A434), iPhone 18 Pro, Greeter
 - **Independent checks.** A second agent repeated the memory measurement on fresh simulators: one slim simulator 687 to 850 MB in two runs, one full 2,217 to 2,918 MB in two runs (2.2 to 2.4 GB once settled), two slim at once 1,386 to 1,426 MB in one run. A code review found a fixed 30 s limit on the first command in a new simulator, a missing cancellation test and an omission in this entry. All are fixed. On the fixed code, in slim mode, the end-to-end test (538 s, load 44 at start) and the orders test (113 s, load 14 at start) passed once each.
 - **Not settled:** in the quietest of those runs the whole Mac's memory use rose by 2.0 to 2.3 GB for one slim simulator, while its processes and helpers added up to about 1.0 GB. Other work on the Mac may explain it. Measure again on an idle Mac before promising how many simulators fit.
 - **Not covered:** other iOS runtimes, iPads, 8 and 16 GB Macs, Flutter or React Native apps, remote push, background tasks and universal links.
+
+## MVP · A proxy that loses one chosen reply · 23 December 2026
+
+- **Change:** `http-fault-proxy` passes an app's HTTP traffic to its local backend and can lose the reply to the next request with a given method and path ([ADR 0012](docs/adr/0012-lose-a-chosen-reply.md)).
+- **End to end, no device:** a test client that repeats an unanswered order leaves two rows in a test shop. The scenario sees the lost reply, then `count_equals: 1` fails and `count_equals: 2` passes. The fault is restored, the port is free again and the evidence holds no header or query.
+- **Negative tests:** other methods and paths, an unreachable backend, a reply cut short, an app that hangs up first, tunnels, a busy port, and worlds with shared, chained or non-loopback targets.
+- **New dependencies:** `hyper`, `hyper-util`, `http-body-util` and seven crates they need, all MIT or MIT/Apache-2.0, with no advisory in OSV on this date. No existing crate changed version.
+- An independent review found no blocking defect. It found that optional `Upgrade: h2c` offers got a 501 and that a chunked GET body was lost; both are fixed and tested. A rare miscounted hang-up is documented as a limit.
+- A second independent review found three low-severity defects, all fixed with tests that fail on the old code: trailers were lost, `gzip, chunked` reached the backend as plain `chunked`, and a client that half-closed lost its reply without being counted. Half-closing clients are now documented as a limit.
+- `cargo fmt --all` and `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace` in two parts: 220 passed, 0 failed, 6 ignored. After the review fixes and merging the slim iOS change: `cargo fmt`, `clippy` and `cargo deny` clean, `cargo test --workspace --locked` 231 passed, 0 failed, 6 ignored.
+- **Not covered:** any real app, emulator or simulator through the proxy.

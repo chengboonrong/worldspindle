@@ -2,6 +2,7 @@
 //! behind a mutex that no await holds, so commits stay atomic.
 use crate::{
     backend::Backend,
+    http_proxy::HttpProxy,
     protocol::{self, Endpoint, Event, Task},
 };
 use serde::Serialize;
@@ -328,6 +329,16 @@ impl Registry {
                         id,
                         upstream,
                         endpoints[upstream].clone(),
+                        endpoint,
+                        tx.clone(),
+                    )),
+                    Resource::HttpFaultProxy {
+                        listen,
+                        upstream_port,
+                    } => Box::new(HttpProxy::new(
+                        id,
+                        *listen,
+                        *upstream_port,
                         endpoint,
                         tx.clone(),
                     )),

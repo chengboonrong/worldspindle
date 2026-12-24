@@ -1025,7 +1025,11 @@ impl Ctx<'_> {
                 let mut run = self.run.borrow_mut();
                 run.registry.execute(&f.resource.0, Request::Inject(f))?;
                 run.active = Some((f.id.clone(), f.resource.clone()));
-                let record = json!({"id":f.id,"resource":f.resource,"state":"activated","effect":f.effect,"count":f.params.count});
+                let mut record = json!({"id":f.id,"resource":f.resource,"state":"activated","effect":f.effect,"count":f.params.count});
+                if let (Some(method), Some(path)) = (&f.params.method, &f.params.path) {
+                    record["method"] = json!(method);
+                    record["path"] = json!(path);
+                }
                 run.report.faults.push(record.clone());
                 run.journal
                     .append(cause, "fault.activated", &f.resource.0, record)?;

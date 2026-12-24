@@ -78,6 +78,7 @@ As in v0.1, the first passes and the second fails on purpose with two captures. 
 | `http-payment-sandbox` | `currency` | `capture_then_drop_response` | `captures` | `payment.captured`, `payment.reconciled`, `payment.conflict`, `payment.request_rejected` |
 | `escpos-tcp-printer` | `{}` | none | `receipts` | `printer.job_received`, `printer.job_rejected` |
 | `tcp-fault-proxy` | `upstream`, an `http-payment-sandbox` | `drop_response` | none | `proxy.response_dropped` |
+| `http-fault-proxy` | `listen`, `upstream_port` of [your own local backend](docs/BACKEND.md#losing-a-reply) | `drop_response` for one method and path | none | `proxy.response_dropped` |
 
 The cashier's payment link may name a sandbox or a proxy to one. Its printer link may name either printer. A world declares up to eight resources. Server events keep their own `occurred_at` and leave `causation_id` empty. Each server stops after 256 connections per run and journals a `quota_exhausted` event. General HTTP route mocks and app actors are not in scenarios yet.
 

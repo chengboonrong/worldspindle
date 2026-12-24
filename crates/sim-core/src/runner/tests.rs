@@ -2078,3 +2078,85 @@ async fn an_unreadable_backend_is_an_error_and_a_silent_one_times_out() {
     let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
     assert_eq!(rep.status, Status::Timeout, "{:?}", rep.errors);
 }
+
+/// A shop that stores every POST and lists what it stored, and an app that sends one
+/// order and sends it again when it gets no reply.
+#[tokio::test]
+async fn a_lost_reply_shows_the_duplicate_the_app_created() {
+    use std::io::{Read, Write};
+    let shop = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = shop.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut orders = vec![];
+        for stream in shop.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            if buf[..n].starts_with(b"POST") {
+                orders.push(json!({"customer":"mei"}));
+            }
+            let body = json!(orders).to_string();
+            let length = body.len();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = free.local_addr().unwrap().port();
+    drop(free);
+    let app = std::thread::spawn(move || {
+        let mut tries = 0;
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The proxy opens just before the fault goes on, so wait a little after it is up.
+        while std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", listen)) else {
+                continue;
+            };
+            if tries == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            tries += 1;
+            let _ = s.write_all(b"POST /orders?key=hidden HTTP/1.1\r\nHost: shop\r\nAuthorization: hidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            let mut reply = String::new();
+            let _ = s.read_to_string(&mut reply);
+            if reply.starts_with("HTTP/1.1 200") {
+                return tries;
+            }
+        }
+        panic!("no reply");
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let world = format!(
+        r#"{{"sws_version":"0.1.0","metadata":{{"id":"w","name":"W","version":"1"}},
+        "world":{{"seed":1,"clock":"monotonic","isolation":"local"}},
+        "actors":{{"till":{{"adapter":"synthetic-cashier","config":{{"payment_resource":"pay","printer_resource":"ink"}}}}}},
+        "resources":{{"pay":{{"adapter":"payment-sandbox","config":{{"currency":"MYR"}}}},
+        "ink":{{"adapter":"synthetic-printer","config":{{"encoding":"escpos"}}}},
+        "net":{{"adapter":"http-fault-proxy","config":{{"listen":{listen},"upstream_port":{upstream}}}}},
+        "shop":{{"adapter":"http-json","config":{{"port":{upstream},"queries":{{"orders":{{"path":"/orders"}}}}}}}}}},
+        "scenarios":["case.yaml"]}}"#
+    );
+    fs::write(tmp.path().join("world.yaml"), world).unwrap();
+    let count = |id: &str, n: u32| json!({"id":id,"assert":{"source":"resource:shop","query":"orders","filter":{"customer":"mei"},"operator":"count_equals","expected":n,"timeout_ms":3000}});
+    let case = json!({"sws_version":"0.1.0","id":"c","steps":[
+        {"id":"fault","inject_fault":{"id":"lost","resource":"net","effect":"drop_response","params":{"method":"POST","path":"/orders"}}},
+        {"id":"lost","wait_for":{"event":"proxy.response_dropped","timeout_ms":9000,"filter":{"path":"/orders","status":200}}},
+        count("two", 2),
+        count("one", 1),
+    ]});
+    fs::write(tmp.path().join("case.yaml"), case.to_string()).unwrap();
+    let p = load(tmp.path().join("world.yaml")).unwrap();
+    let (_tx, rx) = watch::channel(false);
+    let rep = run(&p, "c", tmp.path(), rx).await.unwrap();
+    assert_eq!(app.join().unwrap(), 2);
+    assert_eq!(rep.status, Status::Fail, "{:?}", rep.errors);
+    assert_eq!(step(&rep, "two")["status"], "PASS", "{:?}", rep.steps);
+    assert_eq!(step(&rep, "one")["status"], "FAIL", "{:?}", rep.steps);
+    let events = fs::read_to_string(rep.directory.join("events.jsonl")).unwrap();
+    // Cleanup restored the fault, freed the port and kept the app's secrets out.
+    assert!(events.contains("fault.restored") && !events.contains("hidden"));
+    std::net::TcpListener::bind(("127.0.0.1", listen)).unwrap();
+}
