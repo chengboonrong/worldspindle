@@ -97,6 +97,19 @@ pub struct AndroidApp {
     #[serde(default = "default_boot")]
     pub boot_timeout_ms: u64,
 }
+/// How many of the simulator's own services run (ADR 0013).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IosServices {
+    #[default]
+    Full,
+    Slim,
+}
+impl IosServices {
+    fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IosApp {
@@ -108,6 +121,8 @@ pub struct IosApp {
     /// Package-relative path to a simulator `.app` bundle.
     pub app: String,
     pub bundle_id: String,
+    #[serde(default, skip_serializing_if = "IosServices::is_full")]
+    pub services: IosServices,
     #[serde(default = "default_boot")]
     pub boot_timeout_ms: u64,
 }

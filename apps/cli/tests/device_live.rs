@@ -5,6 +5,7 @@
 //!
 //! - `ios_*` needs macOS, Xcode and idb. `WORLDSPINDLE_IOS_DEVICE` overrides the
 //!   simulator device type.
+//!   `WORLDSPINDLE_IOS_SERVICES=slim` trims the simulator's services.
 //! - `android_*` needs ANDROID_HOME with build-tools 35.0.0, platform 35 and an
 //!   AVD. `WORLDSPINDLE_AVD` overrides its name (default `worldspindle_phone`).
 //!   Set `WORLDSPINDLE_ANDROID_RUNNER=simee` to clone a Simee golden AVD.
@@ -254,6 +255,9 @@ fn package(app_src: &str, app: &str) -> tempfile::TempDir {
                 &device,
             );
         }
+        if env::var("WORLDSPINDLE_IOS_SERVICES").as_deref() == Ok("slim") {
+            text = text.replace("bundle_id:", "services: slim\n      bundle_id:");
+        }
         fs::write(tmp.path().join(world), text).unwrap();
     }
     fs::create_dir(tmp.path().join("apps")).unwrap();
@@ -320,6 +324,17 @@ fn check_pass(report: &Value, actors: &[&str]) {
             assert_eq!(runtime["golden"], runtime["avd"]);
             assert_eq!(runtime["clone"], format!("worldspindle-{run}-{actor}"));
             assert_eq!(runtime["read_only"], true);
+        }
+        if runtime["platform"] == "ios" {
+            let slim = env::var("WORLDSPINDLE_IOS_SERVICES").as_deref() == Ok("slim");
+            assert_eq!(runtime["services"] == "slim", slim);
+            assert_eq!(runtime["services_off"].is_u64(), slim);
+            // CoreSimulator keeps the folder of a deleted simulator.
+            let folder = format!(
+                "/private/var/tmp/com.apple.CoreSimulator.SimDevice.{}",
+                runtime["udid"].as_str().unwrap()
+            );
+            assert!(!Path::new(&folder).join("disabled.plist").exists());
         }
         assert!(report["artifacts"][format!("{actor}-screen.png")].is_string());
         assert!(report["artifacts"][format!("{actor}-ui.json")].is_string());
