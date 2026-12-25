@@ -1096,7 +1096,9 @@ async fn scroll_deadline_includes_settling() {
     );
 }
 
-#[tokio::test]
+// The `city` step waits 1.5 s by design inside its 2 s default timeout. Paused
+// time measures that budget against the runner's waits, not the host's speed.
+#[tokio::test(start_paused = true)]
 async fn typing_scrolls_a_covered_field_above_the_keyboard() {
     let steps = r#"
   - {id: launch, action: {actor: phone, operation: launch_app}}
