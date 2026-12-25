@@ -66,7 +66,6 @@ impl Runner {
         cancel: watch::Receiver<bool>,
     ) -> Result<Self> {
         let world = &package.world;
-        let registry = Registry::new(package);
         let run_id = RunId(format!("run-{}-{}", journal::wall_ns(), std::process::id()));
         let dir = out.join(&run_id.0);
         fs::create_dir_all(out)?;
@@ -81,6 +80,7 @@ impl Runner {
             actor.cloned(),
         )?;
         journal.secrets = crate::redact::Secrets::new(scenario.secrets.clone());
+        let registry = Registry::new(package, &journal.secrets);
         let mut adapters: BTreeMap<_, _> = registry
             .devices
             .iter()
@@ -355,6 +355,9 @@ impl Runner {
     /// Masks secrets in the report before it is written or returned.
     fn redact_report(&mut self) {
         let (secrets, r) = (&self.journal.secrets, &mut self.report);
+        for rec in &mut r.assertions {
+            secrets.assertion_numbers(rec);
+        }
         for rows in [
             &mut r.steps,
             &mut r.assertions,
@@ -458,16 +461,8 @@ impl Runner {
         a: &Assertion,
         read: Option<Vec<Value>>,
     ) -> Result<Status> {
-        // Journal rows are stored masked, so compare them with masked values.
-        let journal = read.is_none() && !a.source.starts_with("resource:");
         let backend = read.is_some() && a.source.starts_with("resource:");
-        let (mut filter, mut expected) = (a.filter.clone(), a.expected.clone());
-        let mut field = a.field.clone().unwrap_or_default();
-        if journal {
-            filter = self.journal.secrets.filter(&filter);
-            self.journal.secrets.value(&mut expected);
-            field = self.journal.secrets.text(&field);
-        }
+        let field = a.field.as_deref().unwrap_or_default();
         let mut rows = if let Some(rows) = read {
             rows
         } else if let Some(key) = a.source.strip_prefix("resource:") {
@@ -484,7 +479,7 @@ impl Runner {
             };
             values
         } else {
-            self.journal.rows(0)?
+            self.journal.rows()?
         };
         let read = rows.len();
         let get: Get = if backend {
@@ -492,18 +487,13 @@ impl Runner {
         } else {
             journal::field
         };
-        let (actual, status) = evaluate(a.operator, &mut rows, get, &filter, &field, &expected);
+        let (actual, status) = evaluate(a.operator, &mut rows, get, &a.filter, field, &a.expected);
         let mut rec = json!({"id":id,"assertion":a,"actual":actual,"matches":rows.len(),"status":status,"provenance":a.source});
         if backend {
             // Nothing else records what the backend answered.
             rows.truncate(20);
             rec["read"] = json!(read);
             rec["rows"] = json!(rows);
-            self.journal.secrets.data(&mut rec["rows"]);
-            // A count is the engine's own number, never the backend's.
-            if !matches!(a.operator, Operator::CountEquals) {
-                self.journal.secrets.data(&mut rec["actual"]);
-            }
         }
         self.report.assertions.push(rec.clone());
         self.journal

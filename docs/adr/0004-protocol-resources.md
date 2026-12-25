@@ -8,7 +8,7 @@
 
 Add three resource adapters. The SWS format stays at 0.1.0 because only the adapter catalogue grows.
 
-- `escpos-tcp-printer` records one job per connection with the lab's limits and preview rules. It journals `printer.job_received` or `printer.job_rejected` and exposes `receipts` with seeded receipt IDs, SHA-256, preview and cut count. Raw jobs are written as `receipt-N.bin`.
+- `escpos-tcp-printer` records one job per connection with the lab's limits and preview rules. It journals `printer.job_received` or `printer.job_rejected` and exposes `receipts` with seeded receipt IDs, SHA-256, preview and cut count. The receipt digest in both the journal and observations covers `receipt-N.bin` after masking any secrets. The original preview stays available in memory for comparisons.
 - `http-payment-sandbox` serves `POST /payments` with a Content-Length JSON body holding exactly the four SWS payment arguments. It shares the in-process ledger, so idempotency, conflicts and `capture_then_drop_response` keep their semantics. Invalid input gets 400 and no capture. 200 returns the transaction and 409 reports a key conflict.
 - `tcp-fault-proxy` forwards bytes to one `http-payment-sandbox` in the same world. `drop_response` discards the next complete, non-empty upstream reply and closes the client. Traffic sent directly to the sandbox is unaffected.
 

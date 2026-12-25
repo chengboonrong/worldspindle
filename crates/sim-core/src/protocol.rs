@@ -6,6 +6,7 @@ use crate::{
     adapters::{Adapter, AdapterError, Payment, Reply, Request, Result, Snapshot, escpos},
     journal::wall_ns,
     lab::{DEADLINE, MAX_HEADERS, MAX_JOB, MAX_JOBS, inspect, reply},
+    redact::Secrets,
 };
 use serde_json::{Value, json};
 use sim_spec::{Action, Args, Operation, Outcome, ResourceId, token};
@@ -83,6 +84,7 @@ struct Jobs {
 }
 
 pub(crate) struct TcpPrinter {
+    secrets: Secrets,
     id: String,
     seed: u64,
     endpoint: Endpoint,
@@ -91,8 +93,15 @@ pub(crate) struct TcpPrinter {
     task: Option<Task>,
 }
 impl TcpPrinter {
-    pub fn new(id: &ResourceId, seed: u64, endpoint: Endpoint, events: Events) -> Self {
+    pub fn new(
+        id: &ResourceId,
+        seed: u64,
+        endpoint: Endpoint,
+        events: Events,
+        secrets: Secrets,
+    ) -> Self {
         Self {
+            secrets,
             id: id.0.clone(),
             seed,
             endpoint,
@@ -114,9 +123,10 @@ impl Adapter for TcpPrinter {
     }
     fn provision(&mut self) -> Result<()> {
         let (id, seed) = (self.id.clone(), self.seed);
+        let secrets = self.secrets.clone();
         let (jobs, events) = (self.jobs.clone(), self.events.clone());
         self.task = Some(start(&self.endpoint, 0, move |l| {
-            print_jobs(l, id, seed, jobs, events)
+            print_jobs(l, id, seed, jobs, events, secrets)
         })?);
         Ok(())
     }
@@ -150,6 +160,7 @@ async fn print_jobs(
     seed: u64,
     jobs: Arc<Mutex<Jobs>>,
     events: Events,
+    secrets: Secrets,
 ) -> io::Result<()> {
     for _ in 0..MAX_EXCHANGES {
         let (client, _) = listener.accept().await?;
@@ -163,7 +174,12 @@ async fn print_jobs(
             let mut state = lock(&jobs);
             if matches!(read, Ok(Ok(1..=MAX_JOB))) && state.rows.len() < MAX_JOBS {
                 let n = state.rows.len() + 1;
-                let r = inspect(&raw, n);
+                let mut r = inspect(&raw, n);
+                // Keep the original preview for matching, but publish only
+                // the digest of the bytes that collect_evidence will save.
+                if !secrets.is_empty() {
+                    r.sha256 = sim_spec::sha256(&secrets.bytes(&raw));
+                }
                 let row = json!({"receipt_id":format!("rcpt-{seed}-{n}"),"bytes":r.bytes,
                     "sha256":r.sha256,"preview":r.preview,"complete_preview":r.complete_preview,"cuts":r.cuts});
                 state.rows.push(row.clone());
@@ -760,7 +776,13 @@ mod tests {
     #[tokio::test]
     async fn printer_keeps_raw_jobs_and_reports_rejections() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut printer = TcpPrinter::new(&id("printer"), 7, Endpoint::default(), tx);
+        let mut printer = TcpPrinter::new(
+            &id("printer"),
+            7,
+            Endpoint::default(),
+            tx,
+            Secrets::default(),
+        );
         printer.provision().unwrap();
         let addr = printer.endpoint().unwrap();
         let raw = b"\x1b@Table 7\n\x1dV\x00\xff";
@@ -834,7 +856,13 @@ mod tests {
     #[tokio::test]
     async fn printer_stops_at_its_exchange_quota() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut printer = TcpPrinter::new(&id("printer"), 1, Endpoint::default(), tx);
+        let mut printer = TcpPrinter::new(
+            &id("printer"),
+            1,
+            Endpoint::default(),
+            tx,
+            Secrets::default(),
+        );
         printer.provision().unwrap();
         let addr = printer.endpoint().unwrap();
         for _ in 0..MAX_EXCHANGES {
