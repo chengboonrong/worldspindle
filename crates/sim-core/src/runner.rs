@@ -66,7 +66,6 @@ impl Runner {
         cancel: watch::Receiver<bool>,
     ) -> Result<Self> {
         let world = &package.world;
-        let registry = Registry::new(package);
         let run_id = RunId(format!("run-{}-{}", journal::wall_ns(), std::process::id()));
         let dir = out.join(&run_id.0);
         fs::create_dir_all(out)?;
@@ -81,6 +80,7 @@ impl Runner {
             actor.cloned(),
         )?;
         journal.secrets = crate::redact::Secrets::new(scenario.secrets.clone());
+        let registry = Registry::new(package, &journal.secrets);
         let mut adapters: BTreeMap<_, _> = registry
             .devices
             .iter()

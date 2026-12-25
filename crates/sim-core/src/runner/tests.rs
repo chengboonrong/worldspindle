@@ -354,6 +354,37 @@ fn protocol_world() -> Package {
     .unwrap()
 }
 #[tokio::test]
+async fn tcp_receipt_only_publishes_the_hash_of_the_masked_artifact() {
+    let mut p = protocol_world();
+    p.scenarios.get_mut(CASE).unwrap().secrets = vec!["ORD-1001".into()];
+    let (_tmp, _tx, r) = setup(&p);
+    let rep = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(rep.status, Status::Pass, "{:?}", rep.errors);
+    let raw_hash = sha256(b"\x1b@ORDER ORD-1001\nMYR 24.50\n\n\x1dV\x00");
+    let masked = fs::read(rep.directory.join("receipt-1.bin")).unwrap();
+    assert_eq!(masked, b"\x1b@ORDER [secret:1]\nMYR 24.50\n\n\x1dV\x00");
+    let digest = sha256(&masked);
+    assert_eq!(rep.artifacts["receipt-1.bin"], digest);
+    let job = events(&rep)
+        .into_iter()
+        .find(|e| e["type"] == "printer.job_received")
+        .unwrap();
+    assert_eq!(job["payload"]["sha256"], digest);
+    assert_eq!(rep.observations["printer"]["receipts"][0]["sha256"], digest);
+    for entry in fs::read_dir(&rep.directory).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            !bytes
+                .windows(raw_hash.len())
+                .any(|w| w == raw_hash.as_bytes()),
+            "{}",
+            path.display()
+        );
+    }
+}
+
+#[tokio::test]
 async fn protocol_world_recovers_over_loopback_and_closes_endpoints() {
     let p = protocol_world();
     let (_tmp, _tx, r) = setup(&p);

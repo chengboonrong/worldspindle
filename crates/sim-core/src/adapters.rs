@@ -297,7 +297,7 @@ pub(crate) struct Registry {
     pub events: mpsc::UnboundedReceiver<Event>,
 }
 impl Registry {
-    pub fn new(package: &Package) -> Self {
+    pub fn new(package: &Package, secrets: &crate::redact::Secrets) -> Self {
         let world = &package.world;
         let mut backends = BTreeMap::new();
         let seed = world.world.seed;
@@ -324,9 +324,13 @@ impl Registry {
                     Resource::HttpPaymentSandbox { currency } => Box::new(
                         protocol::HttpPayment::new(id, currency, payment(), endpoint, tx.clone()),
                     ),
-                    Resource::EscposTcpPrinter {} => {
-                        Box::new(protocol::TcpPrinter::new(id, seed, endpoint, tx.clone()))
-                    }
+                    Resource::EscposTcpPrinter {} => Box::new(protocol::TcpPrinter::new(
+                        id,
+                        seed,
+                        endpoint,
+                        tx.clone(),
+                        secrets.clone(),
+                    )),
                     Resource::TcpFaultProxy { upstream } => Box::new(protocol::Proxy::new(
                         id,
                         upstream,

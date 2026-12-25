@@ -2,11 +2,12 @@
 //! the report, UI dumps, device logs and receipts. Screenshots are kept as
 //! they are; secure fields are masked on screen by the OS.
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Secret values, longest first, so a secret inside another is masked as
 /// part of the longer one. Masks are for display only.
-#[derive(Default)]
-pub(crate) struct Secrets(Vec<String>);
+#[derive(Clone, Default)]
+pub(crate) struct Secrets(Arc<[String]>);
 
 fn mask(i: usize) -> String {
     format!("[secret:{}]", i + 1)
@@ -16,7 +17,7 @@ impl Secrets {
     pub fn new(mut values: Vec<String>) -> Self {
         values.retain(|s| !s.is_empty());
         values.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        Self(values)
+        Self(values.into())
     }
 
     pub fn is_empty(&self) -> bool {
