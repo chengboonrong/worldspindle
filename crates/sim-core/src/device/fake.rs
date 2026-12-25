@@ -159,7 +159,10 @@ impl Fake {
         let mut s = self.state.borrow_mut();
         *s = State {
             launched: true,
-            slide: if matches!(self.kind.as_str(), "fake-slide" | "fake-offscreen") {
+            slide: if matches!(
+                self.kind.as_str(),
+                "fake-slide" | "fake-offscreen" | "fake-late-slide"
+            ) {
                 3
             } else {
                 0
@@ -193,7 +196,10 @@ impl Fake {
         }
         let mut greet = element("greet", "Greet", 20.0);
         if s.slide > 0 {
-            if self.kind == "fake-offscreen" {
+            if self.kind == "fake-late-slide" {
+                // Stationary through find_still, then the layout changes.
+                greet.frame.y = 60.0;
+            } else if self.kind == "fake-offscreen" {
                 greet.frame = Frame {
                     x: 0.0,
                     y: 0.0,
@@ -280,6 +286,7 @@ impl Fake {
             25 if self.kind == "fake-dead" || (self.kind == "fake-deaf" && !s.ignored_greet) => {
                 s.ignored_greet = true;
             }
+            65 if self.kind == "fake-late-slide" => s.greeting = "Other control".into(),
             25 => s.greeting = format!("Hello, {}", s.name),
             _ => s.focused = None,
         }

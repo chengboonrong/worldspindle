@@ -991,3 +991,22 @@ fn http_fault_proxy_names_its_ports_and_the_request_to_lose() {
         assert!(load(&net, 9090, &fault).is_err(), "{fault}");
     }
 }
+
+#[test]
+fn unrelated_sandbox_cannot_supply_the_cashiers_currency() {
+    for (world, case) in [
+        (WORLD, CASE),
+        (
+            include_str!("../../../examples/restaurant-protocol/world.yaml"),
+            include_str!("../../../examples/restaurant-protocol/scenarios/payment_recovery.yaml"),
+        ),
+    ] {
+        let world = world.replace(
+            "resources:",
+            "resources:\n  other: {adapter: payment-sandbox, config: {currency: USD}}",
+        );
+        validate(&world, case).unwrap();
+        let wrong = case.replace("currency: \"MYR\"", "currency: \"USD\"");
+        assert!(validate(&world, &wrong).is_err());
+    }
+}

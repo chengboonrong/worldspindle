@@ -47,6 +47,11 @@ fn adb_err(step: &'static str) -> impl FnOnce(AndroidError) -> Error {
     }
 }
 
+pub(super) struct Apk<'a> {
+    pub path: &'a Path,
+    pub sha256: &'a str,
+}
+
 pub(crate) struct App {
     android: Android,
     serial: String,
@@ -67,9 +72,9 @@ struct Simee {
 }
 
 impl App {
-    pub async fn boot(
+    pub(super) async fn boot(
         spec: &AndroidApp,
-        apk: &Path,
+        apk: Apk<'_>,
         name: &str,
         log: &Path,
         cancel: watch::Receiver<bool>,
@@ -86,7 +91,7 @@ impl App {
 
     async fn boot_with_tools(
         spec: &AndroidApp,
-        apk: &Path,
+        apk: Apk<'_>,
         name: &str,
         log: &Path,
         cancel: watch::Receiver<bool>,
@@ -154,7 +159,7 @@ impl App {
     async fn prepare(
         &self,
         spec: &AndroidApp,
-        apk: &Path,
+        apk: Apk<'_>,
         log: &Path,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(String, Value)> {
@@ -191,12 +196,24 @@ impl App {
         ] {
             self.shell(&["settings", "put", "global", key, "0"]).await?;
         }
-        let apk = apk.to_str().ok_or(Error::Invalid("APK path"))?;
-        let args = ["-s", &self.serial, "install", "-r", "-t", apk];
+        let path = apk.path.to_str().ok_or(Error::Invalid("APK path"))?;
+        let args = ["-s", &self.serial, "install", "-r", "-t", path];
         (self.android)
             .adb_run(&args, SMALL, Duration::from_secs(120), true)
             .await
             .map_err(adb_err("adb install"))?;
+        // Resolving a launcher alone could select an unrelated preinstalled
+        // app. This actor installs one APK, so require one matching file.
+        let installed = self.shell(&["pm", "path", &spec.package]).await?;
+        let path = installed
+            .trim()
+            .strip_prefix("package:")
+            .filter(|p| p.starts_with('/') && p.ends_with(".apk") && !p.contains(['\n', '\r']))
+            .ok_or(Error::Invalid("pm path"))?;
+        let digest = self.shell(&["sha256sum", &sh_quote(path)]).await?;
+        if digest.split_whitespace().next() != Some(apk.sha256) {
+            return Err(Error::Invalid("installed APK"));
+        }
         let resolved = self
             .shell(&[
                 "cmd",
@@ -281,13 +298,136 @@ impl App {
         let out = self
             .shell(&["am", "start", "-S", "-W", "-n", &self.component])
             .await?;
+        let invalid = || Error::Tool("am start", "launch not confirmed".into());
         if !out.lines().any(|l| l.trim() == "Status: ok") {
-            return Err(Error::Tool("am start", "launch not confirmed".into()));
+            return Err(invalid());
         }
-        Ok(())
+        let (owner, activity) = out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Activity: "))
+            .and_then(|a| a.split_once('/'))
+            .filter(|(_, activity)| !activity.is_empty())
+            .ok_or_else(invalid)?;
+        if owner == self.package()? {
+            return Ok(());
+        }
+        // A request in onCreate can make -W report the permission activity.
+        // A successful read of some other window cannot confirm this launch.
+        if Self::permission_controller(owner) && activity.ends_with(".GrantPermissionsActivity") {
+            self.checked_snapshot(Some(owner)).await?;
+            return Ok(());
+        }
+        Err(invalid())
+    }
+
+    fn package(&self) -> Result<&str> {
+        self.component
+            .split_once('/')
+            .map(|(p, _)| p)
+            .ok_or(Error::Invalid("component"))
+    }
+
+    fn permission_controller(owner: &str) -> bool {
+        matches!(
+            owner,
+            "com.android.permissioncontroller"
+                | "com.google.android.permissioncontroller"
+                | "com.android.packageinstaller"
+                | "com.google.android.packageinstaller"
+        )
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
+        self.checked_snapshot(None).await
+    }
+
+    async fn checked_snapshot(&self, controller: Option<&str>) -> Result<Snapshot> {
+        let package = self.package()?;
+        let activities = ["dumpsys", "activity", "activities"];
+        let invalid = || Error::Invalid("foreground application");
+        for attempt in 0..3 {
+            if attempt > 0 {
+                // Android can omit topResumedActivity while a prompt opens.
+                // Never reuse a tree from an incomplete pair of samples.
+                let _ = super::FOREGROUND_PENDING.try_with(|pending| pending.set(true));
+                self.retries
+                    .borrow_mut()
+                    .push("foreground application unsettled".into());
+                sleep(Duration::from_millis(150)).await;
+            }
+            let before = self.shell(&activities).await?;
+            let Some((record, current)) = Self::resumed(&before, package)? else {
+                continue;
+            };
+            let (owner, snapshot) = self.read_window().await?;
+            if controller.is_some_and(|expected| expected != owner) {
+                return Err(invalid());
+            }
+            if owner != current {
+                // The prompt opened or closed during the dump.
+                if (current == package && Self::permission_controller(&owner)) || owner == package {
+                    continue;
+                }
+                return Err(invalid());
+            }
+            if owner != package {
+                let after = self.shell(&activities).await?;
+                let Some((confirmed, _)) = Self::resumed(&after, package)? else {
+                    continue;
+                };
+                if confirmed != record {
+                    return Err(invalid());
+                }
+            }
+            let _ = super::FOREGROUND_PENDING.try_with(|pending| pending.set(false));
+            return Ok(snapshot);
+        }
+        Err(invalid())
+    }
+
+    /// Only an absent record is transient. A present record must identify
+    /// this app or a permission activity it opened.
+    fn resumed<'a>(dump: &'a str, package: &str) -> Result<Option<(&'a str, &'a str)>> {
+        let invalid = || Error::Invalid("resumed activity");
+        let Some(resumed) = dump
+            .lines()
+            .map(str::trim)
+            .find_map(|l| l.strip_prefix("topResumedActivity="))
+        else {
+            return Ok(None);
+        };
+        if !resumed.starts_with("ActivityRecord{") {
+            return Err(invalid());
+        }
+        let (owner, activity) = resumed
+            .split_whitespace()
+            .find_map(|word| word.split_once('/'))
+            .ok_or_else(invalid)?;
+        if owner == package {
+            return Ok(Some((resumed, owner)));
+        }
+        if !Self::permission_controller(owner) {
+            return Err(Error::Invalid("foreground application"));
+        }
+        let invalid = || Error::Invalid("permission dialog owner");
+        if !activity.ends_with(".GrantPermissionsActivity") {
+            return Err(invalid());
+        }
+        let caller = dump
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| !(line.starts_with("* Hist") && line.ends_with(resumed)))
+            .skip(1)
+            .take_while(|line| !line.starts_with('*'))
+            .flat_map(str::split_whitespace)
+            .find_map(|word| word.strip_prefix("launchedFromPackage="));
+        if caller != Some(package) {
+            return Err(invalid());
+        }
+        Ok(Some((resumed, owner)))
+    }
+
+    async fn read_window(&self) -> Result<(String, Snapshot)> {
         // While a window changes, UIAutomator can print "null root node" and
         // no tree, and an ADB command can stall on a healthy emulator.
         // Reading changes nothing, so read up to three times before giving up.
@@ -301,7 +441,7 @@ impl App {
                     self.retries.borrow_mut().push(e.to_string());
                     sleep(Duration::from_millis(250)).await;
                 }
-                xml => return parse(&xml.map_err(adb_err("read screen"))?),
+                xml => return parse_window(&xml.map_err(adb_err("read screen"))?),
             }
         }
     }
@@ -485,7 +625,11 @@ impl App {
     async fn stop_sdk(&self, mut child: Child) -> Result<Value> {
         // An emulator that already exited may have lost its port to another
         // instance, which now owns the serial. Never send that one `emu kill`.
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| Error::Tool("check emulator", e.to_string()))?
+        {
+            confirm_disconnected(&self.android, &self.serial).await?;
             return Ok(json!({"serial": self.serial, "exited_early": status.code()}));
         }
         let args = ["-s", &self.serial, "emu", "kill"];
@@ -510,11 +654,23 @@ impl App {
 /// Teardown only, so never cancelled: a cancelled run must still confirm that
 /// ADB let go of the emulator rather than report it as leaked.
 async fn wait_for_disconnect(android: &Android, serial: &str) -> Result<()> {
-    for _ in 0..20 {
-        match android.serials(false).await {
-            Ok(list) if !list.iter().any(|s| s == serial) => return Ok(()),
-            _ => sleep(Duration::from_millis(500)).await,
+    for _ in 1..20 {
+        if confirm_disconnected(android, serial).await.is_ok() {
+            return Ok(());
         }
+        sleep(Duration::from_millis(500)).await;
+    }
+    confirm_disconnected(android, serial).await
+}
+
+// A serial without a known owner may be checked but never signalled.
+async fn confirm_disconnected(android: &Android, serial: &str) -> Result<()> {
+    let list = android
+        .serials(false)
+        .await
+        .map_err(adb_err("adb devices"))?;
+    if !list.iter().any(|s| s == serial) {
+        return Ok(());
     }
     Err(Error::Tool(
         "stop emulator",
@@ -658,6 +814,9 @@ impl Simee {
 
     async fn shutdown(&self, android: &Android, serial: Option<&str>) -> Result<Value> {
         let Some(state) = self.state(android).await? else {
+            if let Some(serial) = serial {
+                confirm_disconnected(android, serial).await?;
+            }
             return Ok(json!({"clone": self.name, "serial": serial, "deleted": true}));
         };
         let stopped = if state == "Shutdown" {
@@ -900,7 +1059,12 @@ pub(super) fn input_shown(dump: &str) -> bool {
 
 /// UIAutomator nodes that carry a resource ID name or visible text. Flutter
 /// leaves a text field's label only in `hint`.
+#[cfg(test)]
 pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
+    Ok(parse_window(xml)?.1)
+}
+
+fn parse_window(xml: &[u8]) -> Result<(String, Snapshot)> {
     let text = std::str::from_utf8(xml).map_err(|_| Error::Invalid("UI hierarchy"))?;
     let opts = roxmltree::ParsingOptions {
         nodes_limit: 50000,
@@ -912,6 +1076,11 @@ pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
         .descendants()
         .filter(|n| n.has_tag_name("node"))
         .peekable();
+    let owner = nodes
+        .peek()
+        .and_then(|n| n.attribute("package"))
+        .unwrap_or_default()
+        .to_owned();
     let screen = nodes
         .peek()
         .and_then(|n| bounds(n.attribute("bounds")?))
@@ -940,11 +1109,14 @@ pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
             frame,
         });
     }
-    Ok(Snapshot {
-        screen,
-        elements: out,
-        ..Snapshot::default()
-    })
+    Ok((
+        owner,
+        Snapshot {
+            screen,
+            elements: out,
+            ..Snapshot::default()
+        },
+    ))
 }
 
 /// `[x1,y1][x2,y2]` in screen pixels.
