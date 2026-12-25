@@ -25,6 +25,7 @@ case "$*" in
   "simctl launch --terminate-running-process $udid test.app")
     if [ "$mode" = wrong_launch ]; then echo "other.app: 123"; else echo "test.app: 123"; fi;;
   "ui describe-all --json --udid $udid")
+    if [ -e dismissing ]; then mv dismissing dismissed; echo '[]'; exit 0; fi
     if [ -e screen ]; then cat screen; exit 0; fi
     if [ ! -e read ]; then touch read; echo '[]'; exit 0; fi
     label=Test
@@ -359,4 +360,42 @@ async fn foreground_ios_allows_only_our_system_prompt() {
         );
     }
     app.shutdown().await.unwrap();
+}
+
+// Reduced from the iOS 27 location prompt. The system's Application label
+// is one space and the title is a StaticText, without an Alert node.
+#[test]
+fn device_prompt_ios_blank_label_needs_the_named_permission_dialog() {
+    let frame = json!({"x":0,"y":0,"width":402,"height":874});
+    let mut rows = json!([
+        {"type":"Application","AXLabel":" ","frame":frame},
+        {"type":"StaticText","AXLabel":"Allow “Greeter” to use your location?","frame":frame},
+        {"type":"StaticText","AXLabel":"Greeter shows whether location is allowed.","frame":frame},
+        {"type":"Button","AXLabel":"Allow Once","frame":frame},
+        {"type":"Button","AXLabel":"Allow While Using App","frame":frame},
+        {"type":"Button","AXLabel":"Don’t Allow","frame":frame}
+    ]);
+    let read = |v: &Value, app| parse_for(v.to_string().as_bytes(), Some(app));
+    assert!(read(&rows, "Other").is_err());
+    assert!(read(&rows, "Greeter").is_ok());
+    let mut other = rows.clone();
+    other[1]["AXLabel"] = json!("Allow “Other” to use your location?");
+    other[2]["AXLabel"] = json!("Share your location with “Greeter”.");
+    assert!(read(&other, "Greeter").is_err());
+    rows.as_array_mut().unwrap().truncate(3);
+    assert!(read(&rows, "Greeter").is_err());
+    rows.as_array_mut().unwrap().truncate(1);
+    assert!(read(&rows, "Greeter").is_err());
+    assert!(read(&rows, " ").is_err());
+}
+
+#[tokio::test]
+async fn device_prompt_ios_dismissal_can_briefly_hide_the_app() {
+    let f = Fixture::new("ok");
+    let (app, _) = f.boot(IosServices::Full).await.unwrap();
+    app.launch().await.unwrap();
+    fs::write(f.dir.path().join("dismissing"), "").unwrap();
+    let read = app.snapshot().await;
+    app.shutdown().await.unwrap();
+    assert_eq!(read.unwrap().elements[0].text.as_deref(), Some("Test"));
 }

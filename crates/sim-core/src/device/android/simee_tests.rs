@@ -94,20 +94,30 @@ case "$tool $*" in
     case "$mode" in install|install_leak) fail "install failed";; esac;;
   "adb -s emulator-5554 shell am start -S -W -n test.app/.Main")
     echo "Status: ok"
-    if [ "$mode" = redirected ]; then echo "Activity: other.app/.Main"
-    else echo "Activity: test.app/.Home"; fi;;
+    case "$mode" in
+      redirected) echo "Activity: other.app/.Main";;
+      on_create*) echo "Activity: com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity";;
+      *) echo "Activity: test.app/.Home";;
+    esac;;
   "adb -s emulator-5554 shell uiautomator dump "*) cat screen;;
   "adb -s emulator-5554 shell dumpsys activity activities")
     owner=test.app
-    if [ "$mode" = other_dialog ]; then owner=other.app; fi
+    case "$mode" in other_dialog|on_create_other) owner=other.app;; esac
     record="ActivityRecord{123 u0 com.android.permissioncontroller/.GrantPermissionsActivity t4}"
+    case "$mode" in
+      on_create*|play_dialog)
+        record="ActivityRecord{216553785 u0 com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity t6}";;
+    esac
+    if [ "$mode" = opening_dialog ] && [ ! -e checked ]; then
+      record="ActivityRecord{789 u0 test.app/.Main t4}"
+    fi
     if [ "$mode" = changed_dialog ] && [ -e checked ]; then
       record="ActivityRecord{456 u0 com.android.permissioncontroller/.GrantPermissionsActivity t5}"
     fi
     touch checked
     echo "  topResumedActivity=$record"
-    echo "  * Hist  #0: $record"
-    echo "    launchedFromUid=10042 launchedFromPackage=$owner userId=0";;
+    echo "  * Hist  #1: $record"
+    echo "    launchedFromUid=10216 launchedFromPackage=$owner launchedFromFeature=null userId=0";;
   "adb -s emulator-5554 shell pm path test.app") echo package:/data/app/test.app/base.apk;;
   "adb -s emulator-5554 shell sha256sum '/data/app/test.app/base.apk'")
     read -r hash < hash
@@ -711,6 +721,7 @@ fn stalling_app(dir: &Path, stalls: u32, cancel: watch::Receiver<bool>) -> App {
         &format!(
             r#"#!/bin/sh
 echo "$3 $4" >> "$0.calls"
+if [ "$4" = dumpsys ]; then exit 0; fi
 [ "$(grep -c uiautomator "$0.calls")" -gt {stalls} ] || exec /bin/sleep 30
 echo '<hierarchy><node package="test.app" bounds="[0,0][10,10]" text="Hi"/></hierarchy>'
 "#
@@ -825,13 +836,69 @@ async fn foreground_android_rejects_a_launcher_after_a_successful_launch() {
 
 #[tokio::test]
 async fn foreground_android_allows_only_a_stable_dialog_for_our_app() {
-    for mode in ["ok", "other_dialog", "changed_dialog"] {
+    for mode in ["ok", "other_dialog", "changed_dialog", "opening_dialog"] {
         let f = Fixture::new(mode);
         let app = f.boot(2000).await.unwrap();
         app.launch().await.unwrap();
         fs::write(f.dir.path().join("screen"), r#"<hierarchy><node package="com.android.permissioncontroller" bounds="[0,0][20,20]" text="Allow"/></hierarchy>"#).unwrap();
         let result = app.snapshot().await;
         app.shutdown().await.unwrap();
-        assert_eq!(result.is_ok(), mode == "ok", "{mode}");
+        assert_eq!(
+            result.is_ok(),
+            matches!(mode, "ok" | "opening_dialog"),
+            "{mode}"
+        );
     }
+}
+
+// Android 36.1 Play image. The controller package and activity namespace differ.
+const PLAY_DIALOG: &str = r#"<hierarchy><node package="com.google.android.permissioncontroller" bounds="[0,0][20,20]" text="Allow"/></hierarchy>"#;
+
+#[tokio::test]
+async fn device_prompt_android_on_create_needs_the_callers_own_dialog() {
+    for mode in [
+        "on_create",
+        "on_create_other",
+        "on_create_launcher",
+        "on_create_app",
+    ] {
+        let f = Fixture::new(mode);
+        let app = f.boot(2000).await.unwrap();
+        let screen = match mode {
+            "on_create_launcher" => PLAY_DIALOG.replace(
+                "com.google.android.permissioncontroller",
+                "com.android.launcher3",
+            ),
+            "on_create_app" => {
+                PLAY_DIALOG.replace("com.google.android.permissioncontroller", "test.app")
+            }
+            _ => PLAY_DIALOG.to_owned(),
+        };
+        fs::write(f.dir.path().join("screen"), screen).unwrap();
+        let result = app.launch().await;
+        app.shutdown().await.unwrap();
+        assert_eq!(result.is_ok(), mode == "on_create", "{mode}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn device_prompt_android_brackets_one_slow_ui_dump() {
+    let f = Fixture::new("play_dialog");
+    let app = f.boot(2000).await.unwrap();
+    app.launch().await.unwrap();
+    fs::write(f.dir.path().join("screen"), PLAY_DIALOG).unwrap();
+    let before = f.calls().len();
+    let screen = app.snapshot().await.unwrap();
+    let calls = f.calls();
+    app.shutdown().await.unwrap();
+    assert_eq!(screen.elements[0].text.as_deref(), Some("Allow"));
+    let activity = "adb -s emulator-5554 shell dumpsys activity activities";
+    assert_eq!(
+        &calls[before..],
+        [
+            activity,
+            "adb -s emulator-5554 shell uiautomator dump /proc/self/fd/1 | cat",
+            activity
+        ]
+    );
 }

@@ -48,7 +48,7 @@ Three hardening changes followed the acceptance run. A `tap` can opt into `expec
 
 ## Amendment · Confirming the app and device removal
 
-On Android, a successful install alone does not identify the package the world requested. Before resolving its launcher, the runner gets the package's single APK path with `pm path` and compares its on-device SHA-256 with the input hash. `am start -W` must also identify an activity in that package.
+On Android, a successful install alone does not identify the package the world requested. Before resolving its launcher, the runner gets the package's single APK path with `pm path` and compares its on-device SHA-256 with the input hash. `am start -W` must identify an activity in that package. When the app requests permission in `onCreate`, Android may instead report a permission controller's `GrantPermissionsActivity`. In that case a snapshot must show that controller with the tested app as the caller before and after the UI dump.
 
 On iOS, the runner checks the bundle identifier before creating a simulator and requires the same identifier and a positive PID from `simctl launch`. The first readable tree may still show the launcher. The runner waits for an Application frame with the expected accessibility label, using the display name, bundle name or executable in that order. idb exposes a label here, so apps with identical labels remain ambiguous and a localized label that differs from the bundle metadata may time out.
 

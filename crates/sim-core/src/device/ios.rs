@@ -280,7 +280,7 @@ impl App {
         // an empty tree or the launcher during the transition.
         let mut tries = 40;
         loop {
-            match self.snapshot().await {
+            match self.read_snapshot().await {
                 Ok(_) => return Ok(()),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) if tries == 0 => return Err(e),
@@ -291,6 +291,24 @@ impl App {
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
+        // Dismissing a system prompt may briefly leave neither tree. Bound
+        // the entire retry window, including time spent waiting for idb.
+        let mut read = self.read_snapshot().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while matches!(read, Err(Error::Invalid("idb foreground application"))) {
+            let retry = async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                self.read_snapshot().await
+            };
+            match tokio::time::timeout_at(deadline, retry).await {
+                Ok(next) => read = next,
+                Err(_) => break,
+            }
+        }
+        read
+    }
+
+    async fn read_snapshot(&self) -> Result<Snapshot> {
         let json = self.idb(&["describe-all", "--json"], 4 * MIB).await?;
         parse_for(&json, Some(&self.display_name))
     }
@@ -542,12 +560,13 @@ pub(super) fn parse(json: &[u8]) -> Result<Snapshot> {
 // on the launcher or an unrelated alert cannot stand in for the app.
 fn permission_prompt(rows: &[Value], name: &str) -> bool {
     let quoted = [format!("“{name}”"), format!("\"{name}\"")];
-    let named = rows.iter().any(|row| {
-        matches!(row["type"].as_str(), Some("Alert" | "StaticText"))
-            && row["AXLabel"]
-                .as_str()
-                .is_some_and(|s| quoted.iter().any(|q| s.contains(q)))
-    });
+    // The later usage description comes from the requesting app and can
+    // mention another app. Only the system title establishes the name.
+    let named = rows
+        .iter()
+        .filter(|row| matches!(row["type"].as_str(), Some("Alert" | "StaticText")))
+        .find_map(|row| row["AXLabel"].as_str().filter(|s| !s.trim().is_empty()))
+        .is_some_and(|title| quoted.iter().any(|q| title.contains(q)));
     named
         && rows.iter().any(|row| {
             row["type"] == "Button"
@@ -573,8 +592,9 @@ fn parse_for(json: &[u8], expected: Option<&str>) -> Result<Snapshot> {
     if let Some(name) = expected {
         let label = app.and_then(|row| row["AXLabel"].as_str());
         let ours = screen.is_some() && label == Some(name);
-        let system = app.is_none() || label == Some("SpringBoard");
-        if !(ours || system && permission_prompt(&rows, name)) {
+        let system =
+            app.is_none() || label.is_some_and(|s| s.trim().is_empty() || s == "SpringBoard");
+        if name.trim().is_empty() || !(ours || system && permission_prompt(&rows, name)) {
             return Err(Error::Invalid("idb foreground application"));
         }
     }
