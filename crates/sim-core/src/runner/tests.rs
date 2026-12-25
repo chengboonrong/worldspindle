@@ -2241,3 +2241,90 @@ async fn a_lost_reply_shows_the_duplicate_the_app_created() {
     assert!(events.contains("fault.restored") && !events.contains("hidden"));
     std::net::TcpListener::bind(("127.0.0.1", listen)).unwrap();
 }
+
+// A synchronous completion cannot be preempted by the scheduler's timer.
+struct LatePrinter {
+    cancel_on_release: Option<watch::Sender<bool>>,
+}
+
+impl Adapter for LatePrinter {
+    fn describe(&self) -> &'static str {
+        "late printer"
+    }
+    fn probe_capabilities(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn execute(&mut self, _: Request<'_>) -> crate::adapters::Result<Reply> {
+        std::thread::sleep(Duration::from_millis(60));
+        Ok(Reply::Completed(
+            Outcome::Ok,
+            "printer.receipt_printed",
+            json!({}),
+        ))
+    }
+    fn observe(&self) -> Option<Snapshot> {
+        None
+    }
+    fn teardown(&mut self) -> crate::adapters::Result<()> {
+        if let Some(tx) = &self.cancel_on_release {
+            tx.send(true).unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn verdict_completed_mismatch_cannot_become_an_expected_timeout() {
+    let mut p = package();
+    steps(&mut p).retain(|s| matches!(s.id.0.as_str(), "print_receipt" | "assert_single_capture"));
+    steps(&mut p).swap(0, 1);
+    let Primitive::Assert(check) = &mut steps(&mut p)[0].primitive else {
+        unreachable!()
+    };
+    check.expected = json!(0);
+    let Primitive::Action(print) = &mut steps(&mut p)[1].primitive else {
+        unreachable!()
+    };
+    print.timeout_ms = 30;
+    print.expect_outcome = Expected::One(Outcome::Timeout);
+    let (_tmp, _tx, mut r) = setup(&p);
+    r.registry.devices.insert(
+        "printer".into(),
+        Box::new(LatePrinter {
+            cancel_on_release: None,
+        }),
+    );
+    let report = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(report.status, Status::Fail);
+    assert_eq!(report.steps[1]["outcome"], "ok");
+    assert!(
+        !events(&report)
+            .iter()
+            .any(|e| e["type"] == "action.deadline")
+    );
+}
+
+#[tokio::test]
+async fn verdict_cancellation_during_release_never_passes() {
+    let mut p = package();
+    steps(&mut p).retain(|s| {
+        !matches!(
+            s.id.0.as_str(),
+            "print_receipt" | "wait_receipt_event" | "assert_single_receipt"
+        )
+    });
+    let (_tmp, tx, mut r) = setup(&p);
+    r.registry.devices.insert(
+        "printer".into(),
+        Box::new(LatePrinter {
+            cancel_on_release: Some(tx),
+        }),
+    );
+    let report = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_eq!(report.status, Status::Cancelled);
+    assert_eq!(report.cleanup.len(), 3);
+    assert_eq!(
+        events(&report).last().unwrap()["payload"]["status"],
+        "CANCELLED"
+    );
+}
