@@ -2273,8 +2273,7 @@ impl Adapter for LatePrinter {
     }
 }
 
-#[tokio::test]
-async fn verdict_completed_mismatch_cannot_become_an_expected_timeout() {
+async fn late_printer_report(expected: Expected) -> (TempDir, Report) {
     let mut p = package();
     steps(&mut p).retain(|s| matches!(s.id.0.as_str(), "print_receipt" | "assert_single_capture"));
     steps(&mut p).swap(0, 1);
@@ -2286,7 +2285,7 @@ async fn verdict_completed_mismatch_cannot_become_an_expected_timeout() {
         unreachable!()
     };
     print.timeout_ms = 30;
-    print.expect_outcome = Expected::One(Outcome::Timeout);
+    print.expect_outcome = expected;
     let (_tmp, _tx, mut r) = setup(&p);
     r.registry.devices.insert(
         "printer".into(),
@@ -2294,7 +2293,25 @@ async fn verdict_completed_mismatch_cannot_become_an_expected_timeout() {
             cancel_on_release: None,
         }),
     );
-    let report = r.drive(&p.scenarios[CASE]).await.unwrap();
+    (_tmp, r.drive(&p.scenarios[CASE]).await.unwrap())
+}
+
+#[tokio::test]
+async fn verdict_late_ok_passes_when_ok_and_timeout_are_both_allowed() {
+    let (_tmp, report) =
+        late_printer_report(Expected::Many(vec![Outcome::Ok, Outcome::Timeout])).await;
+    assert_eq!(report.status, Status::Pass);
+    assert_eq!(report.steps[1]["outcome"], "ok");
+    assert!(
+        !events(&report)
+            .iter()
+            .any(|e| e["type"] == "action.deadline")
+    );
+}
+
+#[tokio::test]
+async fn verdict_completed_mismatch_cannot_become_an_expected_timeout() {
+    let (_tmp, report) = late_printer_report(Expected::One(Outcome::Timeout)).await;
     assert_eq!(report.status, Status::Fail);
     assert_eq!(report.steps[1]["outcome"], "ok");
     assert!(

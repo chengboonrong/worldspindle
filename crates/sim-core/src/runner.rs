@@ -849,16 +849,18 @@ impl Ctx<'_> {
             status = Status::Timeout
         }
         if status == Status::Timeout
-            && outcome.get().is_none()
             && let Primitive::Action(a) = &step.primitive
         {
-            self.run.borrow_mut().journal.append(
-                cause,
-                "action.deadline",
-                "engine",
-                json!({"outcome":Outcome::Timeout}),
-            )?;
-            outcome.set(Some(Outcome::Timeout));
+            // A late completion already has its own outcome and journal entry.
+            if outcome.get().is_none() {
+                self.run.borrow_mut().journal.append(
+                    cause,
+                    "action.deadline",
+                    "engine",
+                    json!({"outcome":Outcome::Timeout}),
+                )?;
+                outcome.set(Some(Outcome::Timeout));
+            }
             if a.expect_outcome.allows(Outcome::Timeout) {
                 status = Status::Pass
             }
