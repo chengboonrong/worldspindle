@@ -17,3 +17,9 @@ Business apps are tested in CI against staging backends with test accounts. A ru
 - A secret that the app transforms (hashed, base64, split across events) is not recognised and is stored as the app wrote it.
 - A secret on a plain text field is visible in screenshots.
 - Suites run scenarios one after another. Running scenarios of one world in parallel is not supported.
+
+## Amendment · Exact journal matching
+
+A mask can also occur as literal text, and a secret can coincide with an event key. SQLite still determines committed event order and supplies the wait cursor. The runner masks events before inserting them, keeping a private in-memory copy only of rows changed by masking. Waits and journal assertions read those originals for exact comparisons. Export reads only SQLite. This costs memory proportional to changed rows for the duration of a run.
+
+Synthetic receipt bytes used to appear twice. Only the masked binary artifact is exported now, since a JSON array of byte values can reveal the original text even after string redaction.

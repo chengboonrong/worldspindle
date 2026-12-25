@@ -3,6 +3,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sim_spec::{ActorId, CommandId, EventId, Filter, RunId, WorldId};
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -29,6 +30,8 @@ pub(crate) struct Journal {
     actor: Option<ActorId>,
     pub start: Instant,
     seq: i64,
+    // Only changed rows need an in-memory original for exact matching.
+    originals: BTreeMap<i64, Value>,
     /// Wakes every waiter after each append.
     pub news: Arc<Notify>,
     /// Masked in every event before it is stored.
@@ -48,6 +51,7 @@ impl Journal {
             actor,
             start: Instant::now(),
             seq: 0,
+            originals: BTreeMap::new(),
             news: Arc::default(),
             secrets: Default::default(),
         })
@@ -91,34 +95,61 @@ impl Journal {
             "correlation_id":self.run,"causation_id":cause.step,
             "provenance":{"source":origin,"fidelity":fidelity},"payload":payload
         });
+        let original = (!self.secrets.is_empty()).then(|| event.clone());
+        if kind == "assertion.evaluated" {
+            self.secrets.assertion_numbers(&mut event["payload"]);
+        }
         self.secrets.value(&mut event);
         self.db.execute(
             "INSERT INTO events(sequence,event) VALUES(?1,?2)",
             params![seq, event.to_string()],
         )?;
+        if let Some(original) = original
+            && original != event
+        {
+            self.originals.insert(seq, original);
+        }
         self.seq = seq;
         self.news.notify_waiters();
         tracing::debug!(seq, kind, "appended event");
         Ok(())
     }
-    pub fn rows(&self, after: i64) -> Result<Vec<Value>> {
+    /// Read in committed order. Never derive a cursor from redacted JSON.
+    fn scan(&self, after: i64, mut visit: impl FnMut(i64, Value) -> bool) -> Result<()> {
         let mut stmt = self
             .db
-            .prepare("SELECT event FROM events WHERE sequence>?1 ORDER BY sequence")?;
-        stmt.query_map([after], |row| row.get::<_, String>(0))?
-            .map(|s| Ok(serde_json::from_str(&s?)?))
-            .collect()
+            .prepare("SELECT sequence,event FROM events WHERE sequence>?1 ORDER BY sequence")?;
+        let mut rows = stmt.query([after])?;
+        while let Some(row) = rows.next()? {
+            let seq = row.get(0)?;
+            let event = match self.originals.get(&seq) {
+                Some(original) => original.clone(),
+                None => serde_json::from_str(&row.get::<_, String>(1)?)?,
+            };
+            if !visit(seq, event) {
+                break;
+            }
+        }
+        Ok(())
+    }
+    pub fn rows(&self) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        self.scan(0, |_, event| {
+            rows.push(event);
+            true
+        })?;
+        Ok(rows)
     }
     /// The sequence of the first matching event after `cursor`.
-    // ponytail: every wake rescans the rows after the cursor; filter on type in SQL if busy worlds slow waits.
-    /// Events are stored masked, so the filter is masked the same way.
     pub fn consume(&self, cursor: i64, kind: &str, filter: &Filter) -> Result<Option<i64>> {
-        let (filter, kind) = (self.secrets.filter(filter), self.secrets.text(kind));
-        Ok(self
-            .rows(cursor)?
-            .iter()
-            .find(|row| row["type"] == kind && matches(row, &filter))
-            .map(|row| row["sequence"].as_i64().expect("stored sequence")))
+        let mut matched = None;
+        self.scan(cursor, |seq, event| {
+            if event["type"] == kind && matches(&event, filter) {
+                matched = Some(seq);
+            }
+            matched.is_none()
+        })?;
+        Ok(matched)
     }
     pub fn export(self, path: &Path) -> Result<()> {
         use std::io::Write;

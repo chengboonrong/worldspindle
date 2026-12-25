@@ -45,6 +45,8 @@ pub(crate) struct Receipt {
     order_id: String,
     amount_minor: i64,
     currency: String,
+    // Export only the masked receipt artifact, never the original byte array.
+    #[serde(skip)]
     pub raw: Vec<u8>,
 }
 
