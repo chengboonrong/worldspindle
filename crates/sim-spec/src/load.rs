@@ -66,6 +66,13 @@ fn typed<T: DeserializeOwned>(path: &str, v: Value) -> Result<T> {
     serde_path_to_error::deserialize(v).map_err(|e| invalid(path, e))
 }
 
+fn payment<'a>(world: &'a World, links: &Links) -> Option<&'a Resource> {
+    match world.resources.get(&links.payment_resource) {
+        Some(Resource::TcpFaultProxy { upstream }) => world.resources.get(upstream),
+        other => other,
+    }
+}
+
 pub fn load(path: impl AsRef<Path>) -> Result<Package> {
     let path = path
         .as_ref()
@@ -131,11 +138,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Package> {
                 continue;
             }
         };
-        let payment = match world.resources.get(&links.payment_resource) {
-            Some(Resource::TcpFaultProxy { upstream }) => world.resources.get(upstream),
-            other => other,
-        };
-        if !payment.is_some_and(Resource::is_payment) {
+        if !payment(&world, links).is_some_and(Resource::is_payment) {
             return Err(invalid(
                 &format!("actors.{actor}.config.payment_resource"),
                 "expected a payment sandbox or a proxy to one",
@@ -678,9 +681,8 @@ impl Parser<'_> {
                     "invalid args.amount_minor",
                 )?;
                 check(
-                    w.resources
-                        .values()
-                        .any(|r| r.currency() == Some(args.currency.as_str())),
+                    matches!(actor, Some(Actor::SyntheticCashier(links))
+                        if payment(w, links).and_then(Resource::currency) == Some(&args.currency)),
                     "args.currency differs from sandbox",
                 )?;
                 check(

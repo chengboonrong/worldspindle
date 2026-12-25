@@ -282,10 +282,17 @@ fn ios_runtime_lookup_and_udid_shape() {
         r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[{{"udid":"{udid}"}}],"x":[]}}}}"#
     );
     assert_eq!(
-        ios::runtime_of(list.as_bytes(), udid).as_deref(),
+        ios::runtime_of(list.as_bytes(), udid).unwrap().as_deref(),
         Some("com.apple.CoreSimulator.SimRuntime.iOS-27-0")
     );
-    assert_eq!(ios::runtime_of(list.as_bytes(), "other"), None);
+    assert_eq!(ios::runtime_of(list.as_bytes(), "other").unwrap(), None);
+    for malformed in [
+        r#"{}"#,
+        r#"{"devices":{"iOS":{}}}"#,
+        r#"{"devices":{"iOS":[{}]}}"#,
+    ] {
+        assert!(ios::runtime_of(malformed.as_bytes(), udid).is_err());
+    }
     assert!(ios::udid_ok(udid));
     for bad in [
         "",

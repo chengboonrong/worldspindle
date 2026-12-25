@@ -38,7 +38,7 @@ case "$tool $*" in
       mid_boot|stuck) fail "boot failed";;
     esac;;
   "simee list --platform android --json")
-    if [ -f state ]; then
+    if [ -f state ] && [ "$mode" != missing_clone ]; then
       read -r state < state
       printf '[{"name":"clone","state":"%s"}]\n' "$state"
     else
@@ -56,6 +56,7 @@ case "$tool $*" in
     rm state;;
   "adb devices -l")
     echo "List of devices attached"
+    if [ ! -f state ]; then exit 0; fi
     read -r state < state
     if [ "$state" = Shutdown ]; then exit 0; fi
     case "$mode" in
@@ -91,6 +92,15 @@ case "$tool $*" in
   "adb -s emulator-5554 shell settings put global "*) ;;
   "adb -s emulator-5554 install "*)
     case "$mode" in install|install_leak) fail "install failed";; esac;;
+  "adb -s emulator-5554 shell am start -S -W -n test.app/.Main")
+    echo "Status: ok"
+    if [ "$mode" = redirected ]; then echo "Activity: other.app/.Main"
+    else echo "Activity: test.app/.Home"; fi;;
+  "adb -s emulator-5554 shell pm path test.app") echo package:/data/app/test.app/base.apk;;
+  "adb -s emulator-5554 shell sha256sum '/data/app/test.app/base.apk'")
+    read -r hash < hash
+    if [ "$mode" = other_apk ]; then hash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; fi
+    echo "$hash  /data/app/test.app/base.apk";;
   "adb -s emulator-5554 shell cmd package resolve-activity "*) echo test.app/.Main;;
   "adb -s emulator-5554 shell getprop ro.build.version.sdk") echo 36;;
   "adb -s emulator-5554 shell input keyevent "*)
@@ -125,6 +135,11 @@ impl Fixture {
     fn new(mode: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("mode"), format!("{mode}\n")).unwrap();
+        fs::write(
+            dir.path().join("hash"),
+            format!("{}\n", sim_spec::sha256(b"test.apk")),
+        )
+        .unwrap();
         for tool in ["simee", "adb"] {
             let exe = dir.path().join(tool);
             crate::write_executable(&exe, TOOL);
@@ -148,7 +163,10 @@ impl Fixture {
         let android = Android::with_adb(dir.join("adb"), cancel.clone());
         App::boot_with_tools(
             &spec,
-            Path::new(&spec.apk),
+            Apk {
+                path: Path::new(&spec.apk),
+                sha256: &sim_spec::sha256(b"test.apk"),
+            },
             "clone",
             &dir.join("log"),
             cancel,
@@ -373,7 +391,7 @@ async fn absent_clone_needs_no_cleanup() {
     fs::remove_file(f.dir.path().join("state")).unwrap();
     let before = f.calls().len();
     app.shutdown().await.unwrap();
-    assert_eq!(&f.calls()[before..], [LIST]);
+    assert_eq!(&f.calls()[before..], [LIST, DEVICES]);
 }
 
 #[tokio::test]
@@ -577,7 +595,11 @@ async fn exited_sdk_frees_its_port_without_touching_the_serial() {
     assert_eq!(reserve_port(&[], |_| true).unwrap().0, 5556);
     let info = app.shutdown().await.unwrap();
     assert_eq!(info["exited_early"], 0);
-    assert!(!f.dir.path().join("calls").exists(), "no adb call");
+    assert_eq!(
+        f.calls(),
+        [DEVICES],
+        "inventory only, no call against the serial"
+    );
     assert_eq!(reserve_port(&[], |_| true).unwrap().0, 5554);
 }
 
@@ -728,4 +750,44 @@ async fn a_cancelled_screen_read_is_not_repeated() {
     assert!(matches!(read, Err(Error::Cancelled)));
     assert_eq!(calls().matches("uiautomator").count(), 1);
     assert!(app.read_retries().is_empty());
+}
+
+#[tokio::test]
+async fn installed_package_cannot_stand_in_for_a_different_apk() {
+    let f = Fixture::new("other_apk");
+    let error = f.boot(2000).await.err().expect("wrong APK booted");
+    assert!(matches!(error, Error::Invalid("installed APK")), "{error}");
+    assert!(!f.dir.path().join("state").exists());
+}
+
+#[tokio::test]
+async fn absent_clone_cannot_hide_a_listed_serial() {
+    let f = Fixture::new("missing_clone");
+    let app = f.boot(2000).await.unwrap();
+    let before = f.calls().len();
+    assert!(app.shutdown().await.is_err());
+    assert_eq!(&f.calls()[before..], [LIST, DEVICES]);
+}
+
+#[tokio::test]
+async fn exited_launcher_cannot_hide_a_listed_serial() {
+    let f = Fixture::new("ok");
+    let app = f.boot(2000).await.unwrap();
+    let before = f.calls().len();
+    let mut child = Command::new("true").spawn().unwrap();
+    child.wait().await.unwrap();
+    assert!(app.stop_sdk(child).await.is_err());
+    assert_eq!(&f.calls()[before..], [DEVICES]);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_start_cannot_confirm_a_different_foreground_package() {
+    for mode in ["ok", "redirected"] {
+        let f = Fixture::new(mode);
+        let app = f.boot(2000).await.unwrap();
+        let result = app.launch().await;
+        app.shutdown().await.unwrap();
+        assert_eq!(result.is_ok(), mode == "ok");
+    }
 }

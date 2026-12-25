@@ -12,6 +12,22 @@ plist="launchd/com.apple.CoreSimulator.SimDevice.$udid/disabled.plist"
 echo "$*" >> calls
 fail() { echo "$1" >&2; exit 1; }
 case "$*" in
+  "-TERM -f idb_companion "*) exit 1;;
+  "-f idb_companion "*)
+    if [ "$mode" = probe_error ]; then exit 2; fi
+    exit 1;;
+  "-extract CFBundleIdentifier "*)
+    if [ "$mode" = other_bundle ]; then echo other.app; else echo test.app; fi;;
+  "-extract CFBundleExecutable "*) echo TestBinary;;
+  "-extract CFBundleDisplayName "*) exit 1;;
+  "-extract CFBundleName "*) echo Test;;
+  "simctl launch --terminate-running-process $udid test.app")
+    if [ "$mode" = wrong_launch ]; then echo "other.app: 123"; else echo "test.app: 123"; fi;;
+  "ui describe-all --json --udid $udid")
+    if [ ! -e read ]; then touch read; echo '[]'; exit 0; fi
+    label=Test
+    if [ ! -e launcher ]; then touch launcher; label=SpringBoard; fi
+    echo '[{"type":"Application","AXLabel":"'$label'","frame":{"x":0,"y":0,"width":100,"height":200}}]';;
   "simctl create "*) touch device; echo "$udid";;
   "simctl bootstatus $udid -b")
     if [ -e "$plist" ]; then cp "$plist" at_boot; fi
@@ -25,10 +41,13 @@ case "$*" in
   "simctl spawn $udid defaults write "*) ;;
   "simctl install $udid test.app") ;;
   "simctl list -j devices")
+    if [ -e failed_delete ]; then echo 'malformed'; exit 0; fi
     if [ -e device ]; then echo '{"devices":{"iOS":[{"udid":"'$udid'"}]}}'
     else echo '{"devices":{}}'; fi;;
   "simctl shutdown $udid") ;;
-  "simctl delete $udid") rm device;;
+  "simctl delete $udid")
+    if [ "$mode" = bad_list ]; then touch failed_delete; fail "delete failed"; fi
+    rm device;;
   *) fail "unexpected command";;
 esac
 "#;
@@ -49,7 +68,9 @@ impl Fixture {
         let udid = format!("{:08X}-89AB-CDEF-0123-{n:012X}", std::process::id());
         fs::write(dir.path().join("udid"), format!("{udid}\n")).unwrap();
         fs::create_dir(dir.path().join("launchd")).unwrap();
-        crate::write_executable(&dir.path().join("xcrun"), TOOL);
+        for tool in ["xcrun", "plutil", "pkill", "pgrep", "idb"] {
+            crate::write_executable(&dir.path().join(tool), TOOL);
+        }
         Self {
             dir,
             udid,
@@ -67,8 +88,8 @@ impl Fixture {
             boot_timeout_ms: 5000,
         };
         let host = Host {
-            xcrun: self.dir.path().join("xcrun"),
-            idb: "/nonexistent/idb".into(),
+            bin: self.dir.path().to_owned(),
+            idb: self.dir.path().join("idb"),
             launchd: self.dir.path().join("launchd"),
         };
         App::boot_on(
@@ -76,7 +97,6 @@ impl Fixture {
             &spec,
             Path::new(&spec.app),
             "name",
-            "Test".into(),
             self.cancel.subscribe(),
         )
         .await
@@ -230,4 +250,55 @@ fn needed_services_stay_on() {
         let label = format!("com.apple.{name}");
         assert!(!slim::OFF.contains(&label.as_str()), "{label}");
     }
+}
+
+#[tokio::test]
+async fn installed_app_cannot_stand_in_for_a_different_bundle() {
+    let f = Fixture::new("other_bundle");
+    let error = f
+        .boot(IosServices::Full)
+        .await
+        .err()
+        .expect("wrong bundle booted");
+    assert!(
+        matches!(error, Error::Invalid("CFBundleIdentifier")),
+        "{error}"
+    );
+    assert!(!f.called("simctl create"));
+}
+
+#[tokio::test]
+async fn launch_cannot_finish_on_empty_tree_or_launcher() {
+    let f = Fixture::new("ok");
+    let (app, _) = f.boot(IosServices::Full).await.unwrap();
+    app.launch().await.unwrap();
+    app.shutdown().await.unwrap();
+    let calls = fs::read_to_string(f.dir.path().join("calls")).unwrap();
+    assert_eq!(calls.matches("ui describe-all").count(), 3);
+}
+
+#[tokio::test]
+async fn malformed_inventory_cannot_confirm_deletion() {
+    let f = Fixture::new("bad_list");
+    let (app, _) = f.boot(IosServices::Full).await.unwrap();
+    let err = app.shutdown().await.unwrap_err();
+    assert!(matches!(err, Error::Invalid("simctl list")), "{err}");
+    assert!(f.dir.path().join("device").exists());
+}
+
+#[tokio::test]
+async fn failed_probe_cannot_confirm_companion_absence() {
+    let f = Fixture::new("probe_error");
+    let (app, _) = f.boot(IosServices::Full).await.unwrap();
+    let error = app.shutdown().await.unwrap_err();
+    assert!(matches!(error, Error::Tool("pgrep", _)), "{error}");
+}
+
+#[tokio::test]
+async fn launch_cannot_accept_a_different_bundle_in_the_reply() {
+    let f = Fixture::new("wrong_launch");
+    let (app, _) = f.boot(IosServices::Full).await.unwrap();
+    let launch = app.launch().await;
+    app.shutdown().await.unwrap();
+    assert!(launch.is_err());
 }

@@ -197,7 +197,7 @@ impl HttpPayment {
     pub fn new(
         id: &ResourceId,
         currency: &str,
-        ledger: Payment,
+        seed: u64,
         endpoint: Endpoint,
         events: Events,
     ) -> Self {
@@ -206,7 +206,7 @@ impl HttpPayment {
             currency: currency.into(),
             endpoint,
             events,
-            ledger: Arc::new(Mutex::new(ledger)),
+            ledger: Arc::new(Mutex::new(Payment::new(seed, currency))),
             task: None,
         }
     }
@@ -630,13 +630,7 @@ mod tests {
     #[tokio::test]
     async fn sandbox_rejects_malformed_requests_without_capturing() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut pay = HttpPayment::new(
-            &id("pay"),
-            "MYR",
-            Payment::default(),
-            Endpoint::default(),
-            tx,
-        );
+        let mut pay = HttpPayment::new(&id("pay"), "MYR", 0, Endpoint::default(), tx);
         pay.provision().unwrap();
         let addr = pay.endpoint().unwrap();
         assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
@@ -697,13 +691,7 @@ mod tests {
     async fn dropped_reply_is_scoped_to_the_link_and_still_commits() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let upstream = Endpoint::default();
-        let mut pay = HttpPayment::new(
-            &id("pay"),
-            "MYR",
-            Payment::default(),
-            upstream.clone(),
-            tx.clone(),
-        );
+        let mut pay = HttpPayment::new(&id("pay"), "MYR", 0, upstream.clone(), tx.clone());
         let mut link = Proxy::new(&id("link"), &id("pay"), upstream, Endpoint::default(), tx);
         assert!(matches!(
             link.provision(),

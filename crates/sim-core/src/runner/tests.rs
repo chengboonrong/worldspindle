@@ -75,6 +75,20 @@ async fn journal_filters_sqlite_export_and_append_only() {
     assert!(db.execute("UPDATE events SET event='{}'", []).is_err());
 }
 #[tokio::test]
+async fn sandbox_cannot_capture_another_currency_after_validation() {
+    let mut p = package();
+    for step in steps(&mut p) {
+        if let Primitive::Action(a) = &mut step.primitive {
+            a.args.as_mut().unwrap().currency = "USD".into();
+        }
+    }
+    let (_tmp, _tx, r) = setup(&p);
+    let report = r.drive(&p.scenarios[CASE]).await.unwrap();
+    assert_ne!(report.status, Status::Pass);
+    assert_eq!(report.observations["payment"]["captures"], json!([]));
+}
+
+#[tokio::test]
 async fn stale_receipt_cannot_satisfy_second_wait() {
     let mut p = package();
     steps(&mut p).push(wait("printer.receipt_printed", 5));
@@ -1809,6 +1823,18 @@ async fn tap_greet(kind: &str, options: &str) -> (Report, Option<Value>) {
         .find(|e| e["type"] == "action.completed" && e["causation_id"] == "press")
         .map(|mut e| e["payload"].take());
     (rep, completed)
+}
+
+#[tokio::test(start_paused = true)]
+async fn checked_tap_cannot_use_the_old_center_after_settling() {
+    let (rep, completed) =
+        tap_greet("fake-late-slide", ", expect_change: true, timeout_ms: 8000").await;
+    assert_eq!(
+        rep.cleanup[0]["device"]["log"],
+        json!(["launch", "tap 50 25"])
+    );
+    assert_eq!(rep.status, Status::Pass);
+    assert!(completed.unwrap().get("retapped").is_none());
 }
 
 #[tokio::test]

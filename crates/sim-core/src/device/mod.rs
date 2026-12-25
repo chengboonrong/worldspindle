@@ -192,6 +192,7 @@ impl Device {
         id: &ActorId,
         actor: &Actor,
         root: &Path,
+        hashes: &Value,
         run: &str,
         run_dir: &Path,
         cancel: watch::Receiver<bool>,
@@ -203,7 +204,12 @@ impl Device {
             Actor::AndroidApp(a) => {
                 let (app, info) = android::App::boot(
                     a,
-                    &root.join(&a.apk),
+                    android::Apk {
+                        path: &root.join(&a.apk),
+                        sha256: hashes[&a.apk]
+                            .as_str()
+                            .ok_or(DeviceError::Invalid("APK hash"))?,
+                    },
                     &name,
                     &run_dir.join(format!("{id}-emulator.log")),
                     cancel,

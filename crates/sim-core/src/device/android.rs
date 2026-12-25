@@ -47,6 +47,11 @@ fn adb_err(step: &'static str) -> impl FnOnce(AndroidError) -> Error {
     }
 }
 
+pub(super) struct Apk<'a> {
+    pub path: &'a Path,
+    pub sha256: &'a str,
+}
+
 pub(crate) struct App {
     android: Android,
     serial: String,
@@ -67,9 +72,9 @@ struct Simee {
 }
 
 impl App {
-    pub async fn boot(
+    pub(super) async fn boot(
         spec: &AndroidApp,
-        apk: &Path,
+        apk: Apk<'_>,
         name: &str,
         log: &Path,
         cancel: watch::Receiver<bool>,
@@ -86,7 +91,7 @@ impl App {
 
     async fn boot_with_tools(
         spec: &AndroidApp,
-        apk: &Path,
+        apk: Apk<'_>,
         name: &str,
         log: &Path,
         cancel: watch::Receiver<bool>,
@@ -154,7 +159,7 @@ impl App {
     async fn prepare(
         &self,
         spec: &AndroidApp,
-        apk: &Path,
+        apk: Apk<'_>,
         log: &Path,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(String, Value)> {
@@ -191,12 +196,24 @@ impl App {
         ] {
             self.shell(&["settings", "put", "global", key, "0"]).await?;
         }
-        let apk = apk.to_str().ok_or(Error::Invalid("APK path"))?;
-        let args = ["-s", &self.serial, "install", "-r", "-t", apk];
+        let path = apk.path.to_str().ok_or(Error::Invalid("APK path"))?;
+        let args = ["-s", &self.serial, "install", "-r", "-t", path];
         (self.android)
             .adb_run(&args, SMALL, Duration::from_secs(120), true)
             .await
             .map_err(adb_err("adb install"))?;
+        // Resolving a launcher alone could select an unrelated preinstalled
+        // app. This actor installs one APK, so require one matching file.
+        let installed = self.shell(&["pm", "path", &spec.package]).await?;
+        let path = installed
+            .trim()
+            .strip_prefix("package:")
+            .filter(|p| p.starts_with('/') && p.ends_with(".apk") && !p.contains(['\n', '\r']))
+            .ok_or(Error::Invalid("pm path"))?;
+        let digest = self.shell(&["sha256sum", &sh_quote(path)]).await?;
+        if digest.split_whitespace().next() != Some(apk.sha256) {
+            return Err(Error::Invalid("installed APK"));
+        }
         let resolved = self
             .shell(&[
                 "cmd",
@@ -281,7 +298,20 @@ impl App {
         let out = self
             .shell(&["am", "start", "-S", "-W", "-n", &self.component])
             .await?;
-        if !out.lines().any(|l| l.trim() == "Status: ok") {
+        let package = self
+            .component
+            .split_once('/')
+            .ok_or(Error::Invalid("component"))?
+            .0;
+        let activity = out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Activity: "));
+        if !out.lines().any(|l| l.trim() == "Status: ok")
+            || !activity.is_some_and(|a| {
+                a.split_once('/')
+                    .is_some_and(|(p, name)| p == package && !name.is_empty())
+            })
+        {
             return Err(Error::Tool("am start", "launch not confirmed".into()));
         }
         Ok(())
@@ -485,7 +515,11 @@ impl App {
     async fn stop_sdk(&self, mut child: Child) -> Result<Value> {
         // An emulator that already exited may have lost its port to another
         // instance, which now owns the serial. Never send that one `emu kill`.
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| Error::Tool("check emulator", e.to_string()))?
+        {
+            confirm_disconnected(&self.android, &self.serial).await?;
             return Ok(json!({"serial": self.serial, "exited_early": status.code()}));
         }
         let args = ["-s", &self.serial, "emu", "kill"];
@@ -510,11 +544,23 @@ impl App {
 /// Teardown only, so never cancelled: a cancelled run must still confirm that
 /// ADB let go of the emulator rather than report it as leaked.
 async fn wait_for_disconnect(android: &Android, serial: &str) -> Result<()> {
-    for _ in 0..20 {
-        match android.serials(false).await {
-            Ok(list) if !list.iter().any(|s| s == serial) => return Ok(()),
-            _ => sleep(Duration::from_millis(500)).await,
+    for _ in 1..20 {
+        if confirm_disconnected(android, serial).await.is_ok() {
+            return Ok(());
         }
+        sleep(Duration::from_millis(500)).await;
+    }
+    confirm_disconnected(android, serial).await
+}
+
+// A serial without a known owner may be checked but never signalled.
+async fn confirm_disconnected(android: &Android, serial: &str) -> Result<()> {
+    let list = android
+        .serials(false)
+        .await
+        .map_err(adb_err("adb devices"))?;
+    if !list.iter().any(|s| s == serial) {
+        return Ok(());
     }
     Err(Error::Tool(
         "stop emulator",
@@ -658,6 +704,9 @@ impl Simee {
 
     async fn shutdown(&self, android: &Android, serial: Option<&str>) -> Result<Value> {
         let Some(state) = self.state(android).await? else {
+            if let Some(serial) = serial {
+                confirm_disconnected(android, serial).await?;
+            }
             return Ok(json!({"clone": self.name, "serial": serial, "deleted": true}));
         };
         let stopped = if state == "Shutdown" {
