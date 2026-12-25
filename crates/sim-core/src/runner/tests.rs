@@ -746,6 +746,29 @@ async fn cancellation_stops_every_branch() {
     assert_eq!(step(&rep, "b_waits")["status"], "CANCELLED");
 }
 
+#[cfg(unix)]
+pub(crate) async fn ui_step_on(device: Device, steps: &str) -> Status {
+    let (_dir, p) = app_world("fake", steps);
+    let (_tmp, tx, mut runner) = setup(&p);
+    let device = Rc::new(device);
+    let ctx = Ctx {
+        queues: std::mem::take(&mut runner.queues),
+        news: runner.journal.news.clone(),
+        device_cancel: &tx,
+        devices: RefCell::new(vec![(ActorId("phone".into()), device.clone())]),
+        run: &RefCell::new(runner),
+    };
+    let lane = Lane {
+        branch: None,
+        cursor: Cell::new(0),
+        gates: None,
+        current: Cell::new(None),
+    };
+    let result = ctx.step(&lane, &p.scenarios[CASE].steps[0]).await;
+    device.shutdown().await.unwrap();
+    result.unwrap().0
+}
+
 /// A world with one fake app actor `phone` and the given scenario steps.
 fn app_world(avd: &str, steps: &str) -> (TempDir, Package) {
     app_world_with(&[("phone", avd)], steps)

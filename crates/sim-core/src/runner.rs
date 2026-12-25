@@ -2,7 +2,7 @@ use crate::{
     Error, Report, Result, Status,
     adapters::*,
     backend::Backend,
-    device::{Device, DeviceError, Element, Frame},
+    device::{Device, DeviceError, Element, FOREGROUND_PENDING, Frame},
     journal::{self, Cause, Journal},
     protocol,
 };
@@ -824,12 +824,24 @@ impl Ctx<'_> {
             _ => 2000,
         };
         let deadline = start + Duration::from_millis(timeout);
-        let result = tokio::select! {
-            biased;
-            Ok(()) = cancelled(&mut cancel)=>Ok(Status::Cancelled),
-            _=sleep_until(deadline)=>Ok(Status::Timeout),
-            res=self.execute(lane, step, cause, &outcome)=>res,
-        };
+        let result = FOREGROUND_PENDING
+            .scope(Cell::new(false), async {
+                tokio::select! {
+                    biased;
+                    Ok(()) = cancelled(&mut cancel) => Ok(Status::Cancelled),
+                    _ = sleep_until(deadline) => {
+                        // An unconfirmed foreground cannot satisfy an expected selector timeout.
+                        if FOREGROUND_PENDING.with(Cell::get) {
+                            outcome.set(Some(Outcome::RuntimeUnavailable));
+                            Err(Error::Adapter("foreground application not confirmed".into()))
+                        } else {
+                            Ok(Status::Timeout)
+                        }
+                    }
+                    res = self.execute(lane, step, cause, &outcome) => res,
+                }
+            })
+            .await;
         let mut status = match result {
             Ok(s) => s,
             Err(e) => {
@@ -1609,5 +1621,7 @@ async fn cancelled(
     rx.wait_for(|c| *c).await.map(|_| ())
 }
 
+#[cfg(all(test, unix))]
+pub(crate) use tests::ui_step_on;
 #[cfg(test)]
 mod tests;

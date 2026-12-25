@@ -21,6 +21,11 @@ use std::{
 use thiserror::Error;
 use tokio::sync::watch;
 
+tokio::task_local! {
+    /// Scoped to a single step so concurrent lanes cannot affect each other's deadlines.
+    pub(crate) static FOREGROUND_PENDING: std::cell::Cell<bool>;
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum DeviceError {
     #[error("{0} not found; see docs/DEVICES.md")]

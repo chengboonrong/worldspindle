@@ -99,7 +99,9 @@ case "$tool $*" in
       on_create*) echo "Activity: com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity";;
       *) echo "Activity: test.app/.Home";;
     esac;;
-  "adb -s emulator-5554 shell uiautomator dump "*) cat screen;;
+  "adb -s emulator-5554 shell uiautomator dump "*)
+    if [ -e next_screen ]; then cat screen; mv next_screen screen
+    else cat screen; fi;;
   "adb -s emulator-5554 shell dumpsys activity activities")
     owner=test.app
     case "$mode" in other_dialog|on_create_other) owner=other.app;; esac
@@ -113,6 +115,17 @@ case "$tool $*" in
     fi
     if [ "$mode" = changed_dialog ] && [ -e checked ]; then
       record="ActivityRecord{456 u0 com.android.permissioncontroller/.GrantPermissionsActivity t5}"
+    fi
+    if [ -e samples ]; then
+      n=$(grep -c 'shell dumpsys activity activities' calls)
+      sample=$(sed -n "${n}p" samples)
+      case "$sample" in
+        gap|"") echo "Display #0 (activities from top to bottom):"; exit 0;;
+        stall) exec /bin/sleep 30;;
+        app) record="ActivityRecord{115833829 u0 test.app/.MainActivity t6}";;
+        launcher) record="ActivityRecord{777 u0 com.android.launcher3/.Launcher t2}";;
+        dialog) record="ActivityRecord{220265299 u0 com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity t6}";;
+      esac
     fi
     touch checked
     echo "  topResumedActivity=$record"
@@ -721,7 +734,10 @@ fn stalling_app(dir: &Path, stalls: u32, cancel: watch::Receiver<bool>) -> App {
         &format!(
             r#"#!/bin/sh
 echo "$3 $4" >> "$0.calls"
-if [ "$4" = dumpsys ]; then exit 0; fi
+if [ "$4" = dumpsys ]; then
+    echo "topResumedActivity=ActivityRecord{{115833829 u0 test.app/.Main t4}}"
+    exit 0
+fi
 [ "$(grep -c uiautomator "$0.calls")" -gt {stalls} ] || exec /bin/sleep 30
 echo '<hierarchy><node package="test.app" bounds="[0,0][10,10]" text="Hi"/></hierarchy>'
 "#
@@ -817,7 +833,7 @@ async fn successful_start_cannot_confirm_a_different_foreground_package() {
 
 #[tokio::test]
 async fn foreground_android_rejects_a_launcher_after_a_successful_launch() {
-    let f = Fixture::new("ok");
+    let f = transition("ok", "app app app app", APP_TREE);
     let app = f.boot(2000).await.unwrap();
     app.launch().await.unwrap();
     for package in ["test.app", "com.android.launcher3", "other.app", ""] {
@@ -901,4 +917,127 @@ async fn device_prompt_android_brackets_one_slow_ui_dump() {
             activity
         ]
     );
+}
+
+// Android 36.1 showed the app at 24.12 s, no topResumedActivity at
+// 24.45 s, then the Google permission controller at 24.66 s.
+fn transition(mode: &str, samples: &str, screen: &str) -> Fixture {
+    let f = Fixture::new(mode);
+    fs::write(
+        f.dir.path().join("samples"),
+        samples.replace(' ', "\n") + "\n",
+    )
+    .unwrap();
+    fs::write(f.dir.path().join("screen"), screen).unwrap();
+    f
+}
+
+const APP_TREE: &str =
+    r#"<hierarchy><node package="test.app" bounds="[0,0][20,20]" text="Home"/></hierarchy>"#;
+
+#[tokio::test]
+async fn resumed_gap_before_dialog_rechecks_the_caller() {
+    for mode in ["ok", "other_dialog"] {
+        let f = transition(mode, "gap dialog dialog", PLAY_DIALOG);
+        let app = f.boot(2000).await.unwrap();
+        let read = app.snapshot().await;
+        app.shutdown().await.unwrap();
+        assert_eq!(read.is_ok(), mode == "ok");
+        assert_eq!(
+            f.calls()
+                .iter()
+                .filter(|c| c.contains("dumpsys activity"))
+                .count(),
+            if mode == "ok" { 3 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn resumed_gap_after_dialog_discards_the_first_tree() {
+    let f = transition("ok", "dialog gap dialog dialog", PLAY_DIALOG);
+    fs::write(
+        f.dir.path().join("next_screen"),
+        PLAY_DIALOG.replace("Allow", "Deny"),
+    )
+    .unwrap();
+    let app = f.boot(2000).await.unwrap();
+    let read = app.snapshot().await;
+    app.shutdown().await.unwrap();
+    assert_eq!(read.unwrap().elements[0].text.as_deref(), Some("Deny"));
+}
+
+#[tokio::test]
+async fn resumed_gap_during_permission_launch_retries_both_samples() {
+    for samples in ["gap dialog dialog", "dialog gap dialog dialog"] {
+        let f = transition("on_create", samples, PLAY_DIALOG);
+        let app = f.boot(2000).await.unwrap();
+        let launch = app.launch().await;
+        app.shutdown().await.unwrap();
+        launch.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn resumed_gap_then_app_requires_a_new_sample() {
+    let f = transition("ok", "gap app", APP_TREE);
+    let app = f.boot(2000).await.unwrap();
+    let read = app.snapshot().await;
+    app.shutdown().await.unwrap();
+    assert_eq!(read.unwrap().elements[0].text.as_deref(), Some("Home"));
+    assert_eq!(
+        f.calls()
+            .iter()
+            .filter(|c| c.contains("dumpsys activity"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn resumed_gap_then_launcher_rejects_stale_app_xml() {
+    for (samples, screen) in [
+        ("gap launcher", APP_TREE),
+        ("dialog gap launcher", PLAY_DIALOG),
+        ("gap dialog launcher", PLAY_DIALOG),
+    ] {
+        let f = transition("ok", samples, screen);
+        let app = f.boot(2000).await.unwrap();
+        let read = app.snapshot().await;
+        app.shutdown().await.unwrap();
+        assert!(read.is_err(), "{samples}");
+    }
+}
+
+#[tokio::test]
+async fn resumed_gap_until_deadline_never_returns_a_tree() {
+    let f = transition("ok", "gap", APP_TREE);
+    let app = f.boot(2000).await.unwrap();
+    let read = tokio::time::timeout(Duration::from_millis(300), app.snapshot()).await;
+    app.shutdown().await.unwrap();
+    assert!(!matches!(read, Ok(Ok(_))));
+}
+
+#[tokio::test]
+async fn resumed_gap_cannot_satisfy_an_expected_selector_timeout() {
+    for (samples, expected) in [
+        ("gap stall", crate::Status::Error),
+        ("gap app app app app app", crate::Status::Pass),
+    ] {
+        let f = transition("ok", samples, APP_TREE);
+        let app = f.boot(2000).await.unwrap();
+        let status = crate::runner::ui_step_on(
+            crate::device::Device::Android(app),
+            r#"
+  - id: wait
+    action:
+      actor: phone
+      operation: wait_for_element
+      selector: {text: Absent}
+      timeout_ms: 1000
+      expect_outcome: timeout"#,
+        )
+        .await;
+        assert_eq!(status, expected, "{samples}");
+    }
 }

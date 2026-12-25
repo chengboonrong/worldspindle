@@ -344,58 +344,73 @@ impl App {
     async fn checked_snapshot(&self, controller: Option<&str>) -> Result<Snapshot> {
         let package = self.package()?;
         let activities = ["dumpsys", "activity", "activities"];
-        // Sample the activity before the expensive UI dump. Only a permission
-        // window needs this sample; an app window identifies itself in the XML.
-        let before = self.shell(&activities).await;
-        let (owner, mut snapshot) = self.read_window().await?;
-        if controller.is_none() && owner == package {
-            return Ok(snapshot);
-        }
         let invalid = || Error::Invalid("foreground application");
-        if !Self::permission_controller(&owner)
-            || controller.is_some_and(|expected| expected != owner)
-        {
-            return Err(invalid());
-        }
-
-        let mut before = before?;
-        if Self::resumed(&before)?.1 == package {
-            // The prompt opened during this dump. Discard that tree and
-            // bracket one fresh read now that the controller is visible.
-            before = self.shell(&activities).await?;
-            let (current, fresh) = self.read_window().await?;
-            if current != owner {
+        for attempt in 0..3 {
+            if attempt > 0 {
+                // Android can omit topResumedActivity while a prompt opens.
+                // Never reuse a tree from an incomplete pair of samples.
+                let _ = super::FOREGROUND_PENDING.try_with(|pending| pending.set(true));
+                self.retries
+                    .borrow_mut()
+                    .push("foreground application unsettled".into());
+                sleep(Duration::from_millis(150)).await;
+            }
+            let before = self.shell(&activities).await?;
+            let Some((record, current)) = Self::resumed(&before, package)? else {
+                continue;
+            };
+            let (owner, snapshot) = self.read_window().await?;
+            if controller.is_some_and(|expected| expected != owner) {
                 return Err(invalid());
             }
-            snapshot = fresh;
+            if owner != current {
+                // The prompt opened or closed during the dump.
+                if (current == package && Self::permission_controller(&owner)) || owner == package {
+                    continue;
+                }
+                return Err(invalid());
+            }
+            if owner != package {
+                let after = self.shell(&activities).await?;
+                let Some((confirmed, _)) = Self::resumed(&after, package)? else {
+                    continue;
+                };
+                if confirmed != record {
+                    return Err(invalid());
+                }
+            }
+            let _ = super::FOREGROUND_PENDING.try_with(|pending| pending.set(false));
+            return Ok(snapshot);
         }
-        let record = Self::dialog_activity(&before, &owner, package)?;
-        let after = self.shell(&activities).await?;
-        if Self::dialog_activity(&after, &owner, package)? != record {
-            return Err(invalid());
-        }
-        Ok(snapshot)
+        Err(invalid())
     }
 
-    fn resumed(dump: &str) -> Result<(&str, &str, &str)> {
+    /// Only an absent record is transient. A present record must identify
+    /// this app or a permission activity it opened.
+    fn resumed<'a>(dump: &'a str, package: &str) -> Result<Option<(&'a str, &'a str)>> {
         let invalid = || Error::Invalid("resumed activity");
-        let record = dump
+        let Some(resumed) = dump
             .lines()
             .map(str::trim)
             .find_map(|l| l.strip_prefix("topResumedActivity="))
-            .filter(|r| r.starts_with("ActivityRecord{"))
-            .ok_or_else(invalid)?;
-        let (owner, activity) = record
+        else {
+            return Ok(None);
+        };
+        if !resumed.starts_with("ActivityRecord{") {
+            return Err(invalid());
+        }
+        let (owner, activity) = resumed
             .split_whitespace()
             .find_map(|word| word.split_once('/'))
             .ok_or_else(invalid)?;
-        Ok((record, owner, activity))
-    }
-
-    fn dialog_activity<'a>(dump: &'a str, owner: &str, package: &str) -> Result<&'a str> {
+        if owner == package {
+            return Ok(Some((resumed, owner)));
+        }
+        if !Self::permission_controller(owner) {
+            return Err(Error::Invalid("foreground application"));
+        }
         let invalid = || Error::Invalid("permission dialog owner");
-        let (resumed, current, activity) = Self::resumed(dump)?;
-        if current != owner || !activity.ends_with(".GrantPermissionsActivity") {
+        if !activity.ends_with(".GrantPermissionsActivity") {
             return Err(invalid());
         }
         let caller = dump
@@ -409,7 +424,7 @@ impl App {
         if caller != Some(package) {
             return Err(invalid());
         }
-        Ok(resumed)
+        Ok(Some((resumed, owner)))
     }
 
     async fn read_window(&self) -> Result<(String, Snapshot)> {
