@@ -256,6 +256,10 @@ impl Runner {
                 self.error(e)
             }
         }
+        // Cleanup must finish even when cancellation arrives during release.
+        if self.report.status == Status::Pass && *self.cancel.borrow() {
+            self.report.status = Status::Cancelled;
+        }
         self.report.duration_ms = self.journal.start.elapsed().as_millis() as u64;
         let summary = json!({"status":self.report.status,"errors":self.report.errors});
         if let Err(e) = (self.journal).append(Cause::default(), "run.finished", "engine", summary) {
@@ -838,19 +842,25 @@ impl Ctx<'_> {
         };
         if *cancel.borrow() {
             status = Status::Cancelled
-        } else if matches!(status, Status::Pass | Status::Fail) && Instant::now() >= deadline {
+        } else if Instant::now() >= deadline
+            // A completed action mismatch is final, even if journaling ran late.
+            && (status == Status::Pass || (status == Status::Fail && outcome.get().is_none()))
+        {
             status = Status::Timeout
         }
         if status == Status::Timeout
             && let Primitive::Action(a) = &step.primitive
         {
-            self.run.borrow_mut().journal.append(
-                cause,
-                "action.deadline",
-                "engine",
-                json!({"outcome":Outcome::Timeout}),
-            )?;
-            outcome.set(Some(Outcome::Timeout));
+            // A late completion already has its own outcome and journal entry.
+            if outcome.get().is_none() {
+                self.run.borrow_mut().journal.append(
+                    cause,
+                    "action.deadline",
+                    "engine",
+                    json!({"outcome":Outcome::Timeout}),
+                )?;
+                outcome.set(Some(Outcome::Timeout));
+            }
             if a.expect_outcome.allows(Outcome::Timeout) {
                 status = Status::Pass
             }
