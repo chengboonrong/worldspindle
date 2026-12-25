@@ -96,6 +96,18 @@ case "$tool $*" in
     echo "Status: ok"
     if [ "$mode" = redirected ]; then echo "Activity: other.app/.Main"
     else echo "Activity: test.app/.Home"; fi;;
+  "adb -s emulator-5554 shell uiautomator dump "*) cat screen;;
+  "adb -s emulator-5554 shell dumpsys activity activities")
+    owner=test.app
+    if [ "$mode" = other_dialog ]; then owner=other.app; fi
+    record="ActivityRecord{123 u0 com.android.permissioncontroller/.GrantPermissionsActivity t4}"
+    if [ "$mode" = changed_dialog ] && [ -e checked ]; then
+      record="ActivityRecord{456 u0 com.android.permissioncontroller/.GrantPermissionsActivity t5}"
+    fi
+    touch checked
+    echo "  topResumedActivity=$record"
+    echo "  * Hist  #0: $record"
+    echo "    launchedFromUid=10042 launchedFromPackage=$owner userId=0";;
   "adb -s emulator-5554 shell pm path test.app") echo package:/data/app/test.app/base.apk;;
   "adb -s emulator-5554 shell sha256sum '/data/app/test.app/base.apk'")
     read -r hash < hash
@@ -700,14 +712,14 @@ fn stalling_app(dir: &Path, stalls: u32, cancel: watch::Receiver<bool>) -> App {
             r#"#!/bin/sh
 echo "$3 $4" >> "$0.calls"
 [ "$(grep -c uiautomator "$0.calls")" -gt {stalls} ] || exec /bin/sleep 30
-echo '<hierarchy><node bounds="[0,0][10,10]" text="Hi"/></hierarchy>'
+echo '<hierarchy><node package="test.app" bounds="[0,0][10,10]" text="Hi"/></hierarchy>'
 "#
         ),
     );
     App {
         android: Android::with_adb(adb, cancel),
         serial: "emulator-5554".into(),
-        component: String::new(),
+        component: "test.app/.Main".into(),
         instance: RefCell::new(None),
         retries: RefCell::default(),
     }
@@ -789,5 +801,37 @@ async fn successful_start_cannot_confirm_a_different_foreground_package() {
         let result = app.launch().await;
         app.shutdown().await.unwrap();
         assert_eq!(result.is_ok(), mode == "ok");
+    }
+}
+
+#[tokio::test]
+async fn foreground_android_rejects_a_launcher_after_a_successful_launch() {
+    let f = Fixture::new("ok");
+    let app = f.boot(2000).await.unwrap();
+    app.launch().await.unwrap();
+    for package in ["test.app", "com.android.launcher3", "other.app", ""] {
+        let xml = format!(
+            r#"<hierarchy><node package="{package}" bounds="[0,0][20,20]" text="Home"/></hierarchy>"#
+        );
+        fs::write(f.dir.path().join("screen"), xml).unwrap();
+        assert_eq!(
+            app.snapshot().await.is_ok(),
+            package == "test.app",
+            "{package}"
+        );
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn foreground_android_allows_only_a_stable_dialog_for_our_app() {
+    for mode in ["ok", "other_dialog", "changed_dialog"] {
+        let f = Fixture::new(mode);
+        let app = f.boot(2000).await.unwrap();
+        app.launch().await.unwrap();
+        fs::write(f.dir.path().join("screen"), r#"<hierarchy><node package="com.android.permissioncontroller" bounds="[0,0][20,20]" text="Allow"/></hierarchy>"#).unwrap();
+        let result = app.snapshot().await;
+        app.shutdown().await.unwrap();
+        assert_eq!(result.is_ok(), mode == "ok", "{mode}");
     }
 }

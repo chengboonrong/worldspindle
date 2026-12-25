@@ -318,6 +318,62 @@ impl App {
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
+        let (owner, snapshot) = self.read_window().await?;
+        let (package, _) = self
+            .component
+            .split_once('/')
+            .ok_or(Error::Invalid("component"))?;
+        // Use the package from this dump, not a separate focus sample.
+        if owner == package {
+            return Ok(snapshot);
+        }
+        if matches!(
+            owner.as_str(),
+            "com.android.permissioncontroller"
+                | "com.google.android.permissioncontroller"
+                | "com.android.packageinstaller"
+                | "com.google.android.packageinstaller"
+        ) {
+            // The controller owns the visible window. Bracket a fresh dump
+            // with checks of the resumed activity and its calling package.
+            let before = self.dialog_activity(&owner, package).await?;
+            let (current, dialog) = self.read_window().await?;
+            if current == owner && self.dialog_activity(&owner, package).await? == before {
+                return Ok(dialog);
+            }
+        }
+        Err(Error::Invalid("foreground application"))
+    }
+
+    async fn dialog_activity(&self, owner: &str, package: &str) -> Result<String> {
+        let dump = self.shell(&["dumpsys", "activity", "activities"]).await?;
+        let invalid = || Error::Invalid("permission dialog owner");
+        let resumed = dump
+            .lines()
+            .map(str::trim)
+            .find_map(|l| l.strip_prefix("topResumedActivity="))
+            .filter(|record| {
+                record.starts_with("ActivityRecord{")
+                    && record
+                        .split_whitespace()
+                        .any(|word| word.split_once('/').is_some_and(|(p, _)| p == owner))
+            })
+            .ok_or_else(invalid)?;
+        let caller = dump
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| !(line.starts_with("* Hist") && line.ends_with(resumed)))
+            .skip(1)
+            .take_while(|line| !line.starts_with('*'))
+            .flat_map(str::split_whitespace)
+            .find_map(|word| word.strip_prefix("launchedFromPackage="));
+        if caller != Some(package) {
+            return Err(invalid());
+        }
+        Ok(resumed.to_owned())
+    }
+
+    async fn read_window(&self) -> Result<(String, Snapshot)> {
         // While a window changes, UIAutomator can print "null root node" and
         // no tree, and an ADB command can stall on a healthy emulator.
         // Reading changes nothing, so read up to three times before giving up.
@@ -331,7 +387,7 @@ impl App {
                     self.retries.borrow_mut().push(e.to_string());
                     sleep(Duration::from_millis(250)).await;
                 }
-                xml => return parse(&xml.map_err(adb_err("read screen"))?),
+                xml => return parse_window(&xml.map_err(adb_err("read screen"))?),
             }
         }
     }
@@ -949,7 +1005,12 @@ pub(super) fn input_shown(dump: &str) -> bool {
 
 /// UIAutomator nodes that carry a resource ID name or visible text. Flutter
 /// leaves a text field's label only in `hint`.
+#[cfg(test)]
 pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
+    Ok(parse_window(xml)?.1)
+}
+
+fn parse_window(xml: &[u8]) -> Result<(String, Snapshot)> {
     let text = std::str::from_utf8(xml).map_err(|_| Error::Invalid("UI hierarchy"))?;
     let opts = roxmltree::ParsingOptions {
         nodes_limit: 50000,
@@ -961,6 +1022,11 @@ pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
         .descendants()
         .filter(|n| n.has_tag_name("node"))
         .peekable();
+    let owner = nodes
+        .peek()
+        .and_then(|n| n.attribute("package"))
+        .unwrap_or_default()
+        .to_owned();
     let screen = nodes
         .peek()
         .and_then(|n| bounds(n.attribute("bounds")?))
@@ -989,11 +1055,14 @@ pub(super) fn parse(xml: &[u8]) -> Result<Snapshot> {
             frame,
         });
     }
-    Ok(Snapshot {
-        screen,
-        elements: out,
-        ..Snapshot::default()
-    })
+    Ok((
+        owner,
+        Snapshot {
+            screen,
+            elements: out,
+            ..Snapshot::default()
+        },
+    ))
 }
 
 /// `[x1,y1][x2,y2]` in screen pixels.

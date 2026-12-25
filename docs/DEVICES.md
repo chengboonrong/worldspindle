@@ -152,6 +152,17 @@ The two orders tests start `backend.py` themselves. Run them one at a time, beca
 
 These tests run locally, not in hosted CI. Run them before pushing a change to the device drivers. `WORLDSPINDLE_AVD`, `WORLDSPINDLE_IOS_DEVICE`, `WORLDSPINDLE_BOOT_TIMEOUT_MS` and `WORLDSPINDLE_RUNS_DIR` override the AVD name, the simulator device type and the boot limit, and set where run directories are kept. On a busy host the tests lengthen every scenario `timeout_ms` and the boot limit by the 1-minute load per CPU, between 1 and 4 times and within the loader's limits, and print the factor; `WORLDSPINDLE_TIMEOUT_SCALE` sets it instead.
 
+## Foreground checks on UI reads
+
+The runner checks each snapshot before an action or assertion can use it. If the app has returned to the launcher, the read fails. An assertion expecting zero matches cannot use the launcher as evidence.
+
+- Android checks the root package in the same UIAutomator dump as the elements. For a permission controller window, the runner reads the controller activity and its caller before and after a fresh dump. Both checks must identify the same resumed activity launched by the tested package. An unfamiliar controller or activity dump format can make the check fail.
+- iOS checks the Application frame and label in the same idb tree as the elements. An empty display name falls back to the bundle name and then the executable. A system permission prompt can replace the app tree. It must quote the app name and include a recognized permission button. A prompt with a different app root is rejected.
+
+Neither check guarantees the window will remain unchanged after the snapshot. idb supplies a label and lacks a reliable foreground bundle ID. Two apps with the same label can be indistinguishable. Localized names and unfamiliar system prompt text can prevent confirmation. Prefer permission presets when the prompt itself is outside the test.
+
+If an Android launcher has exited or a Simee clone has disappeared, the runner cannot distinguish a remaining device from another device reusing its serial. It only checks the inventory and can report a cleanup failure for a reused serial.
+
 ## System permission dialogs
 
 Prefer setting permissions at launch. The result does not depend on dialog labels, and no dialog appears:

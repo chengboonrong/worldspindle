@@ -107,14 +107,13 @@ impl App {
         for key in ["CFBundleDisplayName", "CFBundleName"] {
             match read(key).await {
                 Ok(out) => {
-                    display_name = std::str::from_utf8(&out)
+                    let name = std::str::from_utf8(&out)
                         .map_err(|_| Error::Invalid(key))?
-                        .trim_end_matches('\n')
-                        .to_owned();
-                    if display_name.is_empty() {
-                        return Err(Error::Invalid(key));
+                        .trim_end_matches('\n');
+                    if !name.is_empty() {
+                        display_name = name.to_owned();
+                        break;
                     }
-                    break;
                 }
                 // Both name fields are optional.
                 Err(ProcError::Exit(Some(1), _)) => continue,
@@ -281,11 +280,7 @@ impl App {
         // an empty tree or the launcher during the transition.
         let mut tries = 40;
         loop {
-            let read = self
-                .idb(&["describe-all", "--json"], 4 * MIB)
-                .await
-                .and_then(|json| parse_for(&json, Some(&self.display_name)));
-            match read {
+            match self.snapshot().await {
                 Ok(_) => return Ok(()),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) if tries == 0 => return Err(e),
@@ -296,7 +291,8 @@ impl App {
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        parse(&self.idb(&["describe-all", "--json"], 4 * MIB).await?)
+        let json = self.idb(&["describe-all", "--json"], 4 * MIB).await?;
+        parse_for(&json, Some(&self.display_name))
     }
 
     pub async fn tap(&self, x: i64, y: i64) -> Result<()> {
@@ -536,8 +532,36 @@ pub(super) fn text_args(text: &str) -> [&str; 2] {
 
 /// idb's `describe-all --json`: elements with an accessibility identifier or
 /// visible text. Frames are in points, as `idb ui tap` expects.
+#[cfg(test)]
 pub(super) fn parse(json: &[u8]) -> Result<Snapshot> {
     parse_for(json, None)
+}
+
+// A permission prompt can replace the app tree (ADR 0008). Require the
+// quoted app name in the prompt itself and a permission button, so an icon
+// on the launcher or an unrelated alert cannot stand in for the app.
+fn permission_prompt(rows: &[Value], name: &str) -> bool {
+    let quoted = [format!("“{name}”"), format!("\"{name}\"")];
+    let named = rows.iter().any(|row| {
+        matches!(row["type"].as_str(), Some("Alert" | "StaticText"))
+            && row["AXLabel"]
+                .as_str()
+                .is_some_and(|s| quoted.iter().any(|q| s.contains(q)))
+    });
+    named
+        && rows.iter().any(|row| {
+            row["type"] == "Button"
+                && matches!(
+                    row["AXLabel"].as_str(),
+                    Some(
+                        "Allow"
+                            | "Allow Once"
+                            | "Allow While Using App"
+                            | "Don’t Allow"
+                            | "Don't Allow"
+                    )
+                )
+        })
 }
 
 fn parse_for(json: &[u8], expected: Option<&str>) -> Result<Snapshot> {
@@ -546,10 +570,13 @@ fn parse_for(json: &[u8], expected: Option<&str>) -> Result<Snapshot> {
     let screen = app
         .and_then(frame)
         .filter(|f| f.width > 0.0 && f.height > 0.0);
-    if let Some(name) = expected
-        && (screen.is_none() || app.and_then(|row| row["AXLabel"].as_str()) != Some(name))
-    {
-        return Err(Error::Invalid("idb foreground application"));
+    if let Some(name) = expected {
+        let label = app.and_then(|row| row["AXLabel"].as_str());
+        let ours = screen.is_some() && label == Some(name);
+        let system = app.is_none() || label == Some("SpringBoard");
+        if !(ours || system && permission_prompt(&rows, name)) {
+            return Err(Error::Invalid("idb foreground application"));
+        }
     }
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let mut out = Vec::new();

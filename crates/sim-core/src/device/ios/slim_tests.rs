@@ -19,11 +19,13 @@ case "$*" in
   "-extract CFBundleIdentifier "*)
     if [ "$mode" = other_bundle ]; then echo other.app; else echo test.app; fi;;
   "-extract CFBundleExecutable "*) echo TestBinary;;
-  "-extract CFBundleDisplayName "*) exit 1;;
+  "-extract CFBundleDisplayName "*)
+    if [ "$mode" = empty_display ]; then echo; else exit 1; fi;;
   "-extract CFBundleName "*) echo Test;;
   "simctl launch --terminate-running-process $udid test.app")
     if [ "$mode" = wrong_launch ]; then echo "other.app: 123"; else echo "test.app: 123"; fi;;
   "ui describe-all --json --udid $udid")
+    if [ -e screen ]; then cat screen; exit 0; fi
     if [ ! -e read ]; then touch read; echo '[]'; exit 0; fi
     label=Test
     if [ ! -e launcher ]; then touch launcher; label=SpringBoard; fi
@@ -301,4 +303,60 @@ async fn launch_cannot_accept_a_different_bundle_in_the_reply() {
     let launch = app.launch().await;
     app.shutdown().await.unwrap();
     assert!(launch.is_err());
+}
+
+#[tokio::test]
+async fn empty_display_name_falls_back_to_bundle_name() {
+    let f = Fixture::new("empty_display");
+    let (app, _) = f.boot(IosServices::Full).await.unwrap();
+    assert_eq!(app.display_name, "Test");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn foreground_ios_rejects_a_launcher_after_a_successful_launch() {
+    let f = Fixture::new("ok");
+    let (app, _) = f.boot(IosServices::Full).await.unwrap();
+    app.launch().await.unwrap();
+    assert!(app.snapshot().await.is_ok());
+    let screen = f.dir.path().join("screen");
+    for label in ["SpringBoard", "Other"] {
+        fs::write(
+            &screen,
+            json!([{"type":"Application","AXLabel":label,
+            "frame":{"x":0,"y":0,"width":100,"height":200}}])
+            .to_string(),
+        )
+        .unwrap();
+        assert!(app.snapshot().await.is_err(), "accepted {label}");
+    }
+    fs::write(&screen, "[]").unwrap();
+    assert!(app.snapshot().await.is_err());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn foreground_ios_allows_only_our_system_prompt() {
+    let f = Fixture::new("ok");
+    let (app, _) = f.boot(IosServices::Full).await.unwrap();
+    app.launch().await.unwrap();
+    let frame = json!({"x":0,"y":0,"width":100,"height":200});
+    for (owner, name, allowed) in [
+        ("SpringBoard", "Test", true),
+        ("SpringBoard", "Other", false),
+        ("Other", "Test", false),
+    ] {
+        let prompt = json!([
+            {"type":"Application","AXLabel":owner,"frame":frame},
+            {"type":"Alert","AXLabel":format!("Allow “{name}” to use your location?"),"frame":frame},
+            {"type":"Button","AXLabel":"Allow Once","frame":frame}
+        ]);
+        fs::write(f.dir.path().join("screen"), prompt.to_string()).unwrap();
+        assert_eq!(
+            app.snapshot().await.is_ok(),
+            allowed,
+            "{owner} showing {name}"
+        );
+    }
+    app.shutdown().await.unwrap();
 }
