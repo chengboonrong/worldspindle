@@ -35,3 +35,4 @@ Worldspindle masks each secret value as `[secret:1]`, `[secret:2]` and so on in 
 On iOS the simulator's smart quotes and dashes are turned off at boot, so `'` and `"` are typed straight. Typed text may hold any printable ASCII and `\n` (Return), up to 128 characters. The Android driver quotes it for the device shell, so `'; reboot; '` is typed as those characters. No line of it may start with `-`, and it may not contain `%s`, which Android's `input text` reads as a space.
 
 Never point a world at production or a live payment service. Use a staging or local backend and test accounts.
+
