@@ -2,7 +2,7 @@ use crate::{
     Error, Report, Result, Status,
     adapters::*,
     backend::Backend,
-    device::{Device, DeviceError, Element, Frame},
+    device::{Device, DeviceError, Element, FOREGROUND_PENDING, Frame},
     journal::{self, Cause, Journal},
     protocol,
 };
@@ -659,12 +659,13 @@ impl Ctx<'_> {
 
     /// Boots all apps together, then records their results in actor order.
     async fn boot(&self) -> Result<Status> {
-        let (apps, root, cancel, run_id, dir) = {
+        let (apps, root, hashes, cancel, run_id, dir) = {
             let run = self.run.borrow();
             let r = &run.report;
             (
                 run.apps.clone(),
                 run.root.clone(),
+                r.manifest["inputs_sha256"].clone(),
                 run.cancel.clone(),
                 r.run_id.0.clone(),
                 r.directory.clone(),
@@ -680,6 +681,7 @@ impl Ctx<'_> {
                     id,
                     actor,
                     &root,
+                    &hashes,
                     &run_id,
                     &dir,
                     self.device_cancel.subscribe(),
@@ -816,12 +818,24 @@ impl Ctx<'_> {
             _ => 2000,
         };
         let deadline = start + Duration::from_millis(timeout);
-        let result = tokio::select! {
-            biased;
-            Ok(()) = cancelled(&mut cancel)=>Ok(Status::Cancelled),
-            _=sleep_until(deadline)=>Ok(Status::Timeout),
-            res=self.execute(lane, step, cause, &outcome)=>res,
-        };
+        let result = FOREGROUND_PENDING
+            .scope(Cell::new(false), async {
+                tokio::select! {
+                    biased;
+                    Ok(()) = cancelled(&mut cancel) => Ok(Status::Cancelled),
+                    _ = sleep_until(deadline) => {
+                        // An unconfirmed foreground cannot satisfy an expected selector timeout.
+                        if FOREGROUND_PENDING.with(Cell::get) {
+                            outcome.set(Some(Outcome::RuntimeUnavailable));
+                            Err(Error::Adapter("foreground application not confirmed".into()))
+                        } else {
+                            Ok(Status::Timeout)
+                        }
+                    }
+                    res = self.execute(lane, step, cause, &outcome) => res,
+                }
+            })
+            .await;
         let mut status = match result {
             Ok(s) => s,
             Err(e) => {
@@ -1219,13 +1233,9 @@ impl Ctx<'_> {
                 }
                 (Operation::Tap | Operation::TypeText, Some(s), _) => {
                     let field = a.operation == Operation::TypeText;
-                    let (target, snapshot) = uncover(&device, s, field).await?;
+                    let (target, snapshot) = uncover(&device, s, field, a.expect_change).await?;
                     let center = target.center();
-                    let before = if a.operation == Operation::Tap && a.expect_change {
-                        Some(settled(&device, snapshot.elements).await?)
-                    } else {
-                        None
-                    };
+                    let before = a.expect_change.then_some(snapshot.elements);
                     device.tap(center).await?;
                     if let Some(before) = before
                         && !wait_for_change(&device, &before).await?
@@ -1253,7 +1263,7 @@ impl Ctx<'_> {
                 }
                 (Operation::ClearText, Some(s), _) => {
                     device
-                        .tap(uncover(&device, s, true).await?.0.center())
+                        .tap(uncover(&device, s, true, false).await?.0.center())
                         .await?;
                     clear(&device, s).await
                 }
@@ -1369,6 +1379,7 @@ async fn uncover(
     device: &Device,
     selector: &Selector,
     fields: bool,
+    expect_change: bool,
 ) -> crate::device::Result<(Element, crate::device::Snapshot)> {
     let mut swiped = false;
     for attempt in 0..=3 {
@@ -1397,11 +1408,23 @@ async fn uncover(
             swiped = true;
             continue;
         }
-        let (element, snapshot) = find_still(device, selector, fields).await?;
+        let (mut element, mut snapshot) = find_still(device, selector, fields).await?;
+        // Checked taps need a stable screen as well as a stable target. Keep
+        // resolving the selector so the tap and the baseline use the same read.
+        if expect_change {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let (target, next) = find_in(device, selector, fields).await?;
+                let stable = target.frame.has_area() && next.elements == snapshot.elements;
+                (element, snapshot) = (target, next);
+                if stable {
+                    break;
+                }
+            }
+        }
         let keyboard = snapshot.covering_keyboard(&element);
-        // Scrolling keeps going after the finger lifts, so only a swipe can
-        // leave the target off screen.
-        let off = swiped
+        // Scrolling or a late layout change can leave the target off screen.
+        let off = (swiped || expect_change)
             && snapshot
                 .screen
                 .is_some_and(|screen| !screen.contains_center(element.frame));
@@ -1436,19 +1459,6 @@ async fn uncover(
         swiped = true;
     }
     Err(DeviceError::Covered)
-}
-
-/// Polls until two reads 250 ms apart show the same elements, so a change
-/// after a tap is not an animation that was already running.
-async fn settled(device: &Device, mut last: Vec<Element>) -> crate::device::Result<Vec<Element>> {
-    loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let now = device.elements().await?;
-        if now == last {
-            return Ok(now);
-        }
-        last = now;
-    }
 }
 
 const CHANGE_WINDOW: Duration = Duration::from_secs(2);
@@ -1611,5 +1621,7 @@ async fn cancelled(
     rx.wait_for(|c| *c).await.map(|_| ())
 }
 
+#[cfg(all(test, unix))]
+pub(crate) use tests::ui_step_on;
 #[cfg(test)]
 mod tests;

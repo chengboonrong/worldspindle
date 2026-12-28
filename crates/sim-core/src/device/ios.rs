@@ -6,7 +6,7 @@ mod slim;
 mod slim_tests;
 
 use super::{DeviceError as Error, Element, Frame, Result, Snapshot, on_path};
-use crate::process::output;
+use crate::process::{ProcError, output};
 use serde_json::{Value, json};
 use sim_spec::{Grant, IosServices, Permission};
 use std::{
@@ -49,7 +49,7 @@ const PREFS: &[&[&str]] = &[
 /// The host tools, and the folder `launchd_sim` reads its overrides from.
 /// Tests substitute their own.
 struct Host {
-    xcrun: PathBuf,
+    bin: PathBuf,
     idb: PathBuf,
     launchd: PathBuf,
 }
@@ -59,6 +59,7 @@ pub(crate) struct App {
     udid: String,
     bundle_id: String,
     executable: String,
+    display_name: String,
     boot_started: Instant,
     cancel: watch::Receiver<bool>,
 }
@@ -76,29 +77,12 @@ impl App {
         let path = env::var_os("PATH").unwrap_or_default();
         let idb = on_path("idb", &path)?;
         on_path("idb_companion", &path)?;
-        let mut plist = Command::new("/usr/bin/plutil");
-        plist
-            .args([
-                "-extract",
-                "CFBundleExecutable",
-                "raw",
-                "-expect",
-                "string",
-                "-o",
-                "-",
-                "--",
-            ])
-            .arg(app.join("Info.plist"));
-        let out = output(plist, SMALL, Duration::from_secs(10), Some(cancel.clone()))
-            .await
-            .map_err(Error::tool("plutil CFBundleExecutable"))?;
-        let executable = parse_executable(&out)?.to_owned();
         let host = Host {
-            xcrun: "/usr/bin/xcrun".into(),
+            bin: "/usr/bin".into(),
             idb,
             launchd: "/private/var/tmp".into(),
         };
-        Self::boot_on(host, spec, app, name, executable, cancel).await
+        Self::boot_on(host, spec, app, name, cancel).await
     }
 
     async fn boot_on(
@@ -106,9 +90,36 @@ impl App {
         spec: &sim_spec::IosApp,
         app: &Path,
         name: &str,
-        executable: String,
         cancel: watch::Receiver<bool>,
     ) -> Result<(Self, Value)> {
+        let read = |key| host.plist(app, key, cancel.clone());
+        let bundle = read("CFBundleIdentifier")
+            .await
+            .map_err(Error::tool("plutil CFBundleIdentifier"))?;
+        if bundle.strip_suffix(b"\n").unwrap_or(&bundle) != spec.bundle_id.as_bytes() {
+            return Err(Error::Invalid("CFBundleIdentifier"));
+        }
+        let out = read("CFBundleExecutable")
+            .await
+            .map_err(Error::tool("plutil CFBundleExecutable"))?;
+        let executable = parse_executable(&out)?.to_owned();
+        let mut display_name = executable.clone();
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            match read(key).await {
+                Ok(out) => {
+                    let name = std::str::from_utf8(&out)
+                        .map_err(|_| Error::Invalid(key))?
+                        .trim_end_matches('\n');
+                    if !name.is_empty() {
+                        display_name = name.to_owned();
+                        break;
+                    }
+                }
+                // Both name fields are optional.
+                Err(ProcError::Exit(Some(1), _)) => continue,
+                Err(e) => return Err(Error::tool("plutil")(e)),
+            }
+        }
         let mut args = vec!["create", name, &spec.device_type];
         args.extend(spec.runtime.as_deref());
         // Not cancellable: a create killed midway may still finish in
@@ -126,6 +137,7 @@ impl App {
             udid,
             bundle_id: spec.bundle_id.clone(),
             executable,
+            display_name,
             boot_started: Instant::now(),
             cancel,
         };
@@ -200,7 +212,7 @@ impl App {
             .simctl(&["list", "-j", "devices"], Duration::from_secs(30), cancel)
             .await
             .map_err(Error::tool("simctl list"))?;
-        let runtime = runtime_of(&list, &self.udid).ok_or(Error::Invalid("simctl list"))?;
+        let runtime = runtime_of(&list, &self.udid)?.ok_or(Error::Invalid("simctl list"))?;
         let mut info = json!({
             "platform": "ios", "udid": self.udid, "device_type": spec.device_type,
             "runtime": runtime, "bundle_id": self.bundle_id,
@@ -253,15 +265,22 @@ impl App {
             &self.udid,
             &self.bundle_id,
         ];
-        self.host
+        let reply = self
+            .host
             .simctl(&args, Duration::from_secs(30), Some(self.cancel.clone()))
             .await
             .map_err(Error::tool("simctl launch"))?;
-        // simctl returns before the app is frontmost, and until then idb cannot
-        // read the tree. Launch ends once it can, as `am start -W` does.
+        let reply = String::from_utf8_lossy(&reply);
+        if !reply.trim().split_once(": ").is_some_and(|(id, pid)| {
+            id == self.bundle_id && pid.parse::<u32>().is_ok_and(|n| n > 0)
+        }) {
+            return Err(Error::Invalid("simctl launch"));
+        }
+        // simctl returns before the app is frontmost. idb can still show
+        // an empty tree or the launcher during the transition.
         let mut tries = 40;
         loop {
-            match self.snapshot().await {
+            match self.read_snapshot().await {
                 Ok(_) => return Ok(()),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) if tries == 0 => return Err(e),
@@ -272,7 +291,26 @@ impl App {
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        parse(&self.idb(&["describe-all", "--json"], 4 * MIB).await?)
+        // Dismissing a system prompt may briefly leave neither tree. Bound
+        // the entire retry window, including time spent waiting for idb.
+        let mut read = self.read_snapshot().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while matches!(read, Err(Error::Invalid("idb foreground application"))) {
+            let retry = async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                self.read_snapshot().await
+            };
+            match tokio::time::timeout_at(deadline, retry).await {
+                Ok(next) => read = next,
+                Err(_) => break,
+            }
+        }
+        read
+    }
+
+    async fn read_snapshot(&self) -> Result<Snapshot> {
+        let json = self.idb(&["describe-all", "--json"], 4 * MIB).await?;
+        parse_for(&json, Some(&self.display_name))
     }
 
     pub async fn tap(&self, x: i64, y: i64) -> Result<()> {
@@ -360,7 +398,7 @@ impl App {
             .simctl(&["shutdown", &self.udid], wait, None)
             .await;
         let deleted = self.host.simctl(&["delete", &self.udid], wait, None).await;
-        let mut pkill = Command::new("/usr/bin/pkill");
+        let mut pkill = Command::new(self.host.bin.join("pkill"));
         pkill.args([
             "-TERM",
             "-f",
@@ -375,7 +413,7 @@ impl App {
             .simctl(&["list", "-j", "devices"], wait, None)
             .await
             .map_err(Error::tool("simctl list"))?;
-        if runtime_of(&list, &self.udid).is_some() {
+        if runtime_of(&list, &self.udid)?.is_some() {
             let why = deleted.err().map(|e| e.to_string()).unwrap_or_default();
             return Err(Error::Tool(
                 "simctl delete",
@@ -383,24 +421,37 @@ impl App {
             ));
         }
         trimmed.map_err(|e| Error::Tool("remove disabled.plist", e.to_string()))?;
-        let mut pgrep = Command::new("/usr/bin/pgrep");
+        let mut pgrep = Command::new(self.host.bin.join("pgrep"));
         pgrep.args(["-f", &format!("idb_companion --udid {}", self.udid)]);
-        if output(pgrep, SMALL, Duration::from_secs(10), None)
-            .await
-            .is_ok()
-        {
-            return Err(Error::Tool(
-                "stop idb companion",
-                "companion still running".into(),
-            ));
+        match output(pgrep, SMALL, Duration::from_secs(10), None).await {
+            Err(ProcError::Exit(Some(1), _)) => {}
+            Err(e) => return Err(Error::tool("pgrep")(e)),
+            Ok(_) => {
+                return Err(Error::Tool(
+                    "stop idb companion",
+                    "companion still running".into(),
+                ));
+            }
         }
         Ok(json!({"udid": self.udid, "deleted": true, "companion_stopped": true}))
     }
 }
 
 impl Host {
+    async fn plist(
+        &self,
+        app: &Path,
+        key: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> std::result::Result<Vec<u8>, ProcError> {
+        let mut cmd = Command::new(self.bin.join("plutil"));
+        cmd.args(["-extract", key, "raw", "-expect", "string", "-o", "-", "--"])
+            .arg(app.join("Info.plist"));
+        output(cmd, SMALL, Duration::from_secs(10), Some(cancel)).await
+    }
+
     fn simctl_command(&self) -> Command {
-        let mut cmd = Command::new(&self.xcrun);
+        let mut cmd = Command::new(self.bin.join("xcrun"));
         cmd.arg("simctl");
         cmd
     }
@@ -475,18 +526,21 @@ pub(super) fn udid_ok(s: &str) -> bool {
 }
 
 /// The runtime identifier `simctl list -j devices` files the device under.
-pub(super) fn runtime_of(list: &[u8], udid: &str) -> Option<String> {
-    let v: Value = serde_json::from_slice(list).ok()?;
-    v["devices"]
-        .as_object()?
-        .iter()
-        .find_map(|(runtime, devices)| {
-            devices
-                .as_array()?
-                .iter()
-                .any(|d| d["udid"] == udid)
-                .then(|| runtime.clone())
-        })
+pub(super) fn runtime_of(list: &[u8], udid: &str) -> Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    struct Inventory {
+        devices: BTreeMap<String, Vec<Device>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Device {
+        udid: String,
+    }
+    let inventory: Inventory =
+        serde_json::from_slice(list).map_err(|_| Error::Invalid("simctl list"))?;
+    Ok(inventory
+        .devices
+        .into_iter()
+        .find_map(|(runtime, devices)| devices.iter().any(|d| d.udid == udid).then_some(runtime)))
 }
 
 /// idb's text_to_events maps a literal newline to HID Return (40).
@@ -496,13 +550,54 @@ pub(super) fn text_args(text: &str) -> [&str; 2] {
 
 /// idb's `describe-all --json`: elements with an accessibility identifier or
 /// visible text. Frames are in points, as `idb ui tap` expects.
+#[cfg(test)]
 pub(super) fn parse(json: &[u8]) -> Result<Snapshot> {
-    let rows: Vec<Value> = serde_json::from_slice(json).map_err(|_| Error::Invalid("idb"))?;
-    let screen = rows
+    parse_for(json, None)
+}
+
+// A permission prompt can replace the app tree (ADR 0008). Require the
+// quoted app name in the prompt itself and a permission button, so an icon
+// on the launcher or an unrelated alert cannot stand in for the app.
+fn permission_prompt(rows: &[Value], name: &str) -> bool {
+    let quoted = [format!("“{name}”"), format!("\"{name}\"")];
+    // The later usage description comes from the requesting app and can
+    // mention another app. Only the system title establishes the name.
+    let named = rows
         .iter()
-        .find(|row| row["type"] == "Application")
+        .filter(|row| matches!(row["type"].as_str(), Some("Alert" | "StaticText")))
+        .find_map(|row| row["AXLabel"].as_str().filter(|s| !s.trim().is_empty()))
+        .is_some_and(|title| quoted.iter().any(|q| title.contains(q)));
+    named
+        && rows.iter().any(|row| {
+            row["type"] == "Button"
+                && matches!(
+                    row["AXLabel"].as_str(),
+                    Some(
+                        "Allow"
+                            | "Allow Once"
+                            | "Allow While Using App"
+                            | "Don’t Allow"
+                            | "Don't Allow"
+                    )
+                )
+        })
+}
+
+fn parse_for(json: &[u8], expected: Option<&str>) -> Result<Snapshot> {
+    let rows: Vec<Value> = serde_json::from_slice(json).map_err(|_| Error::Invalid("idb"))?;
+    let app = rows.iter().find(|row| row["type"] == "Application");
+    let screen = app
         .and_then(frame)
         .filter(|f| f.width > 0.0 && f.height > 0.0);
+    if let Some(name) = expected {
+        let label = app.and_then(|row| row["AXLabel"].as_str());
+        let ours = screen.is_some() && label == Some(name);
+        let system =
+            app.is_none() || label.is_some_and(|s| s.trim().is_empty() || s == "SpringBoard");
+        if name.trim().is_empty() || !(ours || system && permission_prompt(&rows, name)) {
+            return Err(Error::Invalid("idb foreground application"));
+        }
+    }
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let mut out = Vec::new();
     let mut keyboard_top: Option<f64> = None;

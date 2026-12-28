@@ -122,16 +122,28 @@ impl Adapter for CashierAdapter {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Payment {
-    pub seed: u64,
+    seed: u64,
+    currency: String,
     by_key: BTreeMap<String, usize>,
     ledger: Vec<Capture>,
     fault: Option<(String, u32)>,
 }
 impl Payment {
+    pub fn new(seed: u64, currency: &str) -> Self {
+        Self {
+            seed,
+            currency: currency.into(),
+            by_key: BTreeMap::new(),
+            ledger: Vec::new(),
+            fault: None,
+        }
+    }
     // No await or external I/O between key lookup, commit and response disposition.
     pub fn submit(&mut self, args: &Args) -> Result<Reply> {
+        if args.currency != self.currency {
+            return Err(AdapterError::Unsupported);
+        }
         let key = args
             .idempotency_key
             .as_ref()
@@ -307,22 +319,18 @@ impl Registry {
             .keys()
             .map(|id| (id, Endpoint::default()))
             .collect();
-        let payment = || Payment {
-            seed,
-            ..Default::default()
-        };
         let mut devices: BTreeMap<String, Box<dyn Adapter>> = BTreeMap::new();
         for (id, resource) in &world.resources {
             let endpoint = endpoints[id].clone();
             let device: Box<dyn Adapter> =
                 match resource {
-                    Resource::PaymentSandbox { .. } => Box::new(payment()),
+                    Resource::PaymentSandbox { currency } => Box::new(Payment::new(seed, currency)),
                     Resource::SyntheticPrinter { .. } => Box::new(Printer {
                         seed,
                         receipts: vec![],
                     }),
                     Resource::HttpPaymentSandbox { currency } => Box::new(
-                        protocol::HttpPayment::new(id, currency, payment(), endpoint, tx.clone()),
+                        protocol::HttpPayment::new(id, currency, seed, endpoint, tx.clone()),
                     ),
                     Resource::EscposTcpPrinter {} => Box::new(protocol::TcpPrinter::new(
                         id,
