@@ -55,9 +55,10 @@ jobs:
           start() {
             name=$1
             (
+              began=$(date +%s)
               status=0
               bash -euo pipefail -c "$2" || status=$?
-              echo "$status" > "$RUNNER_TEMP/$name.status"
+              echo "$status $(($(date +%s) - began))" > "$RUNNER_TEMP/$name.status"
             ) > "$RUNNER_TEMP/$name.log" 2>&1 < /dev/null &
           }
           start tools '
@@ -79,11 +80,12 @@ jobs:
           failed=0
           for name in tools build sdk; do
             until [[ -s "$RUNNER_TEMP/$name.status" ]]; do sleep 1; done
-            echo "::group::$name"
+            read -r status took < "$RUNNER_TEMP/$name.status"
+            echo "::group::$name took ${took}s"
             cat "$RUNNER_TEMP/$name.log"
             echo "::endgroup::"
-            if [[ "$(cat "$RUNNER_TEMP/$name.status")" != 0 ]]; then
-              echo "::error::$name failed; its log is above"
+            if [[ "$status" != 0 ]]; then
+              echo "::error::$name failed with status $status; its log is above"
               failed=1
             fi
           done
