@@ -65,14 +65,14 @@ jobs:
       - name: Build the live test before boot
         run: cargo test --locked -p sim-cli --test android_live --no-run
       # The emulator runner installs the latest emulator and system image, which
-      # took 55 s a job to download. A restored copy that is out of date is
-      # updated by the same sdkmanager install, so a run never tests an old one.
-      # The runner image's own emulator is removed first, so two versions never
-      # mix in one directory.
-      - name: Remove the runner image's emulator
+      # took about 50 s a job to download. sdkmanager --install updates an
+      # installed package that is out of date, so a stale cached copy is never
+      # the one tested. Only pushes to main save, so pull requests share main's
+      # copy instead of filling the 10 GB repository cache limit. Any emulator
+      # the runner image might ship is removed first, so two versions never mix.
+      - name: Remove any emulator the runner image ships
         run: |
           test "$ANDROID_HOME" = /usr/local/lib/android/sdk
-          echo "preinstalled emulator: $(sed -n 's/^Pkg.Revision=//p' "$ANDROID_HOME/emulator/source.properties" 2>/dev/null || true)"
           rm -rf "$ANDROID_HOME/emulator"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: sdk-restore
@@ -98,7 +98,7 @@ jobs:
             timeout 135s xvfb-run -a env SDL_VIDEO_DRIVER=x11 SDL_RENDER_DRIVER=software /usr/bin/python3 -u apps/cli/tests/android_mirror.py --live
       - name: Name the installed emulator and system image
         id: sdk-key
-        if: true
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           RESTORED: ${{ steps.sdk-restore.outputs.cache-matched-key }}
         run: |
