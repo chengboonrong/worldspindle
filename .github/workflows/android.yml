@@ -85,9 +85,31 @@ jobs:
             tar -xzf "$archive" --exclude="*/adb"'
           start build 'cargo test --locked -p sim-cli --test android_live --no-run'
           start sdk '
+            until [[ -e "$RUNNER_TEMP/sdk-restored" ]]; do sleep 1; done
             sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
             { yes || true; } | "$sdkmanager" --licenses > /dev/null
             "$sdkmanager" --install emulator "system-images;android-35;google_apis;x86_64" --channel=0 > /dev/null'
+      # The emulator runner installs the latest emulator and system image, which
+      # took about 50 s a job to download. sdkmanager --install updates a cached
+      # package when a newer revision is published, but does not check the
+      # contents of one whose revision is current. Only pushes to main save, so
+      # pull requests share main's copy instead of filling the 10 GB repository
+      # cache limit. Any emulator the runner image might ship is removed first,
+      # so two versions never mix.
+      # The SDK task above starts once the restore is done.
+      - name: Remove any emulator the runner image ships
+        run: |
+          test "$ANDROID_HOME" = /usr/local/lib/android/sdk
+          rm -rf "$ANDROID_HOME/emulator"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: sdk-restore
+        with:
+          path: |
+            /usr/local/lib/android/sdk/emulator
+            /usr/local/lib/android/sdk/system-images/android-35/google_apis/x86_64
+          key: android-sdk-35-google_apis-x86_64-
+          restore-keys: android-sdk-35-google_apis-x86_64-
+      - run: touch "$RUNNER_TEMP/sdk-restored"
       - name: Wait for display tools, the live test build and SDK packages
         timeout-minutes: 10
         run: |
@@ -123,3 +145,22 @@ jobs:
           script: |
             timeout 180s cargo test --locked -p sim-cli --test android_live -- --include-ignored --nocapture
             timeout 135s xvfb-run -a env SDL_VIDEO_DRIVER=x11 SDL_RENDER_DRIVER=software /usr/bin/python3 -u apps/cli/tests/android_mirror.py --live
+      - name: Name the installed emulator and system image
+        id: sdk-key
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          RESTORED: ${{ steps.sdk-restore.outputs.cache-matched-key }}
+        run: |
+          rev() { sed -n 's/^Pkg.Revision=//p' "$ANDROID_HOME/$1/source.properties"; }
+          key="android-sdk-35-google_apis-x86_64-emulator-$(rev emulator)-image-$(rev system-images/android-35/google_apis/x86_64)"
+          echo "restored: $RESTORED"
+          echo "installed: $key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Save the Android emulator and system image
+        if: steps.sdk-key.outputs.key != '' && steps.sdk-key.outputs.key != steps.sdk-restore.outputs.cache-matched-key
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /usr/local/lib/android/sdk/emulator
+            /usr/local/lib/android/sdk/system-images/android-35/google_apis/x86_64
+          key: ${{ steps.sdk-key.outputs.key }}
