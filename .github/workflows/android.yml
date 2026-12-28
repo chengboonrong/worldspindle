@@ -48,22 +48,53 @@ jobs:
             sudo chmod g+rw /dev/kvm
           fi
           test -r /dev/kvm && test -w /dev/kvm
-      - name: Install isolated display tools and verified scrcpy 5.1
+      # The three setup tasks below do not depend on each other, so they run at
+      # once. The emulator runner finds the SDK packages already installed.
+      - name: Start display tools, the live test build and SDK packages
         run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool scrot python3-pil
-          cd "$RUNNER_TEMP"
-          archive=scrcpy-linux-x86_64-v5.1.tar.gz
-          curl -fsSL --retry 3 --max-time 120 -o "$archive" "https://github.com/Genymobile/scrcpy/releases/download/v5.1/$archive"
-          echo "2baf9aa7ce484f23fea9acde48dc9d339a271c04ba36df301a6741ffa96e769e  $archive" | sha256sum -c -
-          tar -xzf "$archive" --exclude='*/adb'
+          start() {
+            name=$1
+            (
+              began=$(date +%s)
+              status=0
+              bash -euo pipefail -c "$2" || status=$?
+              echo "$status $(($(date +%s) - began))" > "$RUNNER_TEMP/$name.status"
+            ) > "$RUNNER_TEMP/$name.log" 2>&1 < /dev/null &
+          }
+          start tools '
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get install -y --no-install-recommends xvfb xauth xdotool scrot python3-pil
+            cd "$RUNNER_TEMP"
+            archive=scrcpy-linux-x86_64-v5.1.tar.gz
+            curl -fsSL --retry 3 --max-time 120 -o "$archive" "https://github.com/Genymobile/scrcpy/releases/download/v5.1/$archive"
+            echo "2baf9aa7ce484f23fea9acde48dc9d339a271c04ba36df301a6741ffa96e769e  $archive" | sha256sum -c -
+            tar -xzf "$archive" --exclude="*/adb"'
+          start build 'cargo test --locked -p sim-cli --test android_live --no-run'
+          start sdk '
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            { yes || true; } | "$sdkmanager" --licenses > /dev/null
+            "$sdkmanager" --install emulator "system-images;android-35;google_apis;x86_64" --channel=0 > /dev/null'
+      - name: Wait for display tools, the live test build and SDK packages
+        timeout-minutes: 10
+        run: |
+          failed=0
+          for name in tools build sdk; do
+            until [[ -s "$RUNNER_TEMP/$name.status" ]]; do sleep 1; done
+            read -r status took < "$RUNNER_TEMP/$name.status"
+            echo "::group::$name took ${took}s"
+            cat "$RUNNER_TEMP/$name.log"
+            echo "::endgroup::"
+            if [[ "$status" != 0 ]]; then
+              echo "::error::$name failed with status $status; its log is above"
+              failed=1
+            fi
+          done
           echo "$RUNNER_TEMP/scrcpy-linux-x86_64-v5.1" >> "$GITHUB_PATH"
+          exit "$failed"
       - name: Check frame comparisons and mirror dependencies
         run: |
           scrcpy --version
           /usr/bin/python3 apps/cli/tests/android_mirror.py
-      - name: Build the live test before boot
-        run: cargo test --locked -p sim-cli --test android_live --no-run
       - name: Boot a disposable AVD and check the CLI
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
