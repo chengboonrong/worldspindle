@@ -1,9 +1,14 @@
 name: Android emulator tests
 
+# No build or test reads the top-level Markdown files or docs/, so a change
+# that touches only those has nothing here to break. A change that also
+# touches anything else runs everything.
 on:
   push:
     branches: [main, feature/android-v0.2]
+    paths-ignore: ['*.md', 'docs/**']
   pull_request:
+    paths-ignore: ['*.md', 'docs/**']
   workflow_dispatch:
 
 permissions:
